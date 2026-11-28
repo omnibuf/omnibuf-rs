@@ -809,16 +809,12 @@ pub fn parse_array_header_typed(body: &[u8], exp_elem_wt: u8) -> Option<(usize, 
     if exp_elem_wt > WIRE_EXTENDED || exp_elem_wt == WIRE_BOOL_TRUE {
         return None;
     }
-    if body.len() < 2 {
+    let &[elem, b1, ..] = body else {
         return None;
-    }
-    // SAFETY: `body.len() >= 2`.
-    let elem = unsafe { *body.get_unchecked(0) };
+    };
     if elem != exp_elem_wt {
         return None;
     }
-    // SAFETY: `body.len() >= 2`.
-    let b1 = unsafe { *body.get_unchecked(1) };
     let (count_u64, pos) = if (b1 & 1) != 0 {
         (u64::from(b1 >> 1), 2)
     } else {
@@ -877,11 +873,9 @@ pub(crate) fn cold_parse_err(msg: &'static str) -> Error {
 /// Decodes a Prefix-Varint starting at `data[pos]`, returning `Some((value, next_pos))` on valid input.
 #[inline(always)]
 pub(crate) fn read_varint_at_opt(data: &[u8], pos: usize) -> Option<(u64, usize)> {
-    let n = data.len();
-    if n.saturating_sub(pos) >= 4 {
-        // SAFETY: `n - pos >= 4`, so 4 bytes at `data.as_ptr().add(pos)` are in bounds.
-        let word =
-            unsafe { core::ptr::read_unaligned(data.as_ptr().add(pos).cast::<u32>()) }.to_le();
+    let tail = data.get(pos..)?;
+    if let Some(head4) = tail.first_chunk::<4>() {
+        let word = u32::from_le_bytes(*head4);
         if (word & 7) != 0 {
             let tz = word.trailing_zeros();
             let width = 1usize << tz;
@@ -889,16 +883,13 @@ pub(crate) fn read_varint_at_opt(data: &[u8], pos: usize) -> Option<(u64, usize)
             let val = u64::from((word << shift_hi) >> (shift_hi + tz + 1));
             return Some((val, pos + width));
         }
-        if (word & 0xFF) == 0 && n - pos >= 9 {
-            // SAFETY: `n - pos >= 9`, so 8 bytes at `pos + 1` are in bounds.
-            let val =
-                unsafe { core::ptr::read_unaligned(data.as_ptr().add(pos + 1).cast::<u64>()) }
-                    .to_le();
-            return Some((val, pos + 9));
+        if (word & 0xFF) == 0 {
+            let rest8 = tail.get(1..)?.first_chunk::<8>()?;
+            return Some((u64::from_le_bytes(*rest8), pos + 9));
         }
         return None;
     }
-    read_varint_at_tail_opt(data, pos)
+    read_varint_at_tail_opt(tail, pos)
 }
 
 /// Decodes a Prefix-Varint starting at `data[pos]`, returning `(value, next_pos)`.
@@ -908,19 +899,14 @@ pub fn read_varint_at(data: &[u8], pos: usize) -> Result<(u64, usize)> {
 }
 
 #[inline(always)]
-fn read_varint_at_tail_opt(data: &[u8], pos: usize) -> Option<(u64, usize)> {
-    let n = data.len();
-    if pos >= n {
-        return None;
-    }
-    // SAFETY: `pos < n`.
-    let b0 = unsafe { *data.get_unchecked(pos) };
+fn read_varint_at_tail_opt(tail: &[u8], pos: usize) -> Option<(u64, usize)> {
+    let &b0 = tail.first()?;
     if (b0 & 1) != 0 {
         return Some((u64::from(b0 >> 1), pos + 1));
     }
-    if (b0 & 2) != 0 && n - pos >= 2 {
-        // SAFETY: `n - pos >= 2`.
-        let u = unsafe { core::ptr::read_unaligned(data.as_ptr().add(pos).cast::<u16>()) }.to_le();
+    if (b0 & 2) != 0 {
+        let head2 = tail.first_chunk::<2>()?;
+        let u = u16::from_le_bytes(*head2);
         return Some((u64::from(u >> 2), pos + 2));
     }
     None
@@ -933,31 +919,22 @@ pub(crate) fn read_len_slice_opt(
     pos: usize,
     min_len: usize,
 ) -> Option<(&[u8], usize)> {
-    let n = data.len();
-    if pos >= n {
-        return None;
-    }
-    // SAFETY: `pos < n`.
-    let b0 = unsafe { *data.get_unchecked(pos) };
+    let tail = data.get(pos..)?;
+    let (&b0, after1) = tail.split_first()?;
     if (b0 & 1) != 0 {
         let len = usize::from(b0 >> 1);
-        let start = pos + 1;
-        if len >= min_len && len <= n - start {
-            let end = start + len;
-            // SAFETY: `start <= end <= n`.
-            return Some((unsafe { data.get_unchecked(start..end) }, end));
+        if len >= min_len {
+            let slice = after1.get(..len)?;
+            return Some((slice, pos + 1 + len));
         }
         return None;
     }
-    if (b0 & 2) != 0 && n - pos >= 2 {
-        // SAFETY: `n - pos >= 2`.
-        let u = unsafe { core::ptr::read_unaligned(data.as_ptr().add(pos).cast::<u16>()) }.to_le();
-        let len = usize::from(u >> 2);
-        let start = pos + 2;
-        if len >= min_len && len <= n - start {
-            let end = start + len;
-            // SAFETY: `start <= end <= n`.
-            return Some((unsafe { data.get_unchecked(start..end) }, end));
+    if (b0 & 2) != 0 {
+        let (head2, after2) = tail.split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_le_bytes(*head2) >> 2);
+        if len >= min_len {
+            let slice = after2.get(..len)?;
+            return Some((slice, pos + 2 + len));
         }
         return None;
     }
@@ -981,27 +958,22 @@ pub(crate) fn read_container_slice_opt(
     pos: usize,
     min_len: usize,
 ) -> Option<(&[u8], usize)> {
-    let n = data.len();
-    if n.saturating_sub(pos) >= 2 {
-        // SAFETY: `n - pos >= 2`, so 2 bytes at `pos` are in bounds.
-        let u = unsafe { core::ptr::read_unaligned(data.as_ptr().add(pos).cast::<u16>()) }.to_le();
+    let tail = data.get(pos..)?;
+    if let Some((head2, after2)) = tail.split_first_chunk::<2>() {
+        let u = u16::from_le_bytes(*head2);
         if (u & 3) == 2 {
             let len = usize::from(u >> 2);
-            let start = pos + 2;
-            if len >= min_len && len <= n - start {
-                let end = start + len;
-                // SAFETY: `start <= end <= n`.
-                return Some((unsafe { data.get_unchecked(start..end) }, end));
+            if len >= min_len {
+                let slice = after2.get(..len)?;
+                return Some((slice, pos + 2 + len));
             }
             return None;
         }
         if (u & 1) != 0 {
             let len = usize::from((u as u8) >> 1);
-            let start = pos + 1;
-            if len >= min_len && len <= n - start {
-                let end = start + len;
-                // SAFETY: `start <= end <= n`.
-                return Some((unsafe { data.get_unchecked(start..end) }, end));
+            if len >= min_len {
+                let slice = tail.get(1..1 + len)?;
+                return Some((slice, pos + 1 + len));
             }
             return None;
         }
@@ -2375,12 +2347,9 @@ impl<'a> Decoder<'a> {
     /// If the next byte equals the pre-encoded 1-byte Prefix-Varint tag `b`, consumes it and returns `true`.
     #[inline(always)]
     pub fn consume_tag1(&mut self, b: u8) -> bool {
-        if self.pos < self.data.len() {
-            // SAFETY: `self.pos < self.data.len()`.
-            if unsafe { *self.data.get_unchecked(self.pos) } == b {
-                self.pos += 1;
-                return true;
-            }
+        if self.data.get(self.pos).copied() == Some(b) {
+            self.pos += 1;
+            return true;
         }
         false
     }
@@ -2388,17 +2357,11 @@ impl<'a> Decoder<'a> {
     /// If the next 2 bytes equal the pre-encoded 2-byte Prefix-Varint tag `tag_le`, consumes them and returns `true`.
     #[inline(always)]
     pub fn consume_tag2(&mut self, tag_le: u16) -> bool {
-        let n = self.data.len();
-        if n.saturating_sub(self.pos) >= 2 {
-            // SAFETY: `n - self.pos >= 2`.
-            let u = unsafe {
-                core::ptr::read_unaligned(self.data.as_ptr().add(self.pos).cast::<u16>())
-            }
-            .to_le();
-            if u == tag_le {
-                self.pos += 2;
-                return true;
-            }
+        if let Some(head2) = self.data.get(self.pos..).and_then(|s| s.first_chunk::<2>())
+            && u16::from_le_bytes(*head2) == tag_le
+        {
+            self.pos += 2;
+            return true;
         }
         false
     }
@@ -2406,13 +2369,10 @@ impl<'a> Decoder<'a> {
     /// If the next byte equals `b_false` or `b_true`, consumes it and returns `Some(is_true)`.
     #[inline(always)]
     pub fn consume_bool_tag1(&mut self, b_false: u8, b_true: u8) -> Option<bool> {
-        if self.pos < self.data.len() {
-            // SAFETY: `self.pos < self.data.len()`.
-            let b = unsafe { *self.data.get_unchecked(self.pos) };
-            if b == b_false || b == b_true {
-                self.pos += 1;
-                return Some(b == b_true);
-            }
+        let &b = self.data.get(self.pos)?;
+        if b == b_false || b == b_true {
+            self.pos += 1;
+            return Some(b == b_true);
         }
         None
     }
@@ -2420,17 +2380,11 @@ impl<'a> Decoder<'a> {
     /// If the next 2 bytes equal `t_false` or `t_true`, consumes them and returns `Some(is_true)`.
     #[inline(always)]
     pub fn consume_bool_tag2(&mut self, t_false: u16, t_true: u16) -> Option<bool> {
-        let n = self.data.len();
-        if n.saturating_sub(self.pos) >= 2 {
-            // SAFETY: `n - self.pos >= 2`.
-            let u = unsafe {
-                core::ptr::read_unaligned(self.data.as_ptr().add(self.pos).cast::<u16>())
-            }
-            .to_le();
-            if u == t_false || u == t_true {
-                self.pos += 2;
-                return Some(u == t_true);
-            }
+        let head2 = self.data.get(self.pos..)?.first_chunk::<2>()?;
+        let u = u16::from_le_bytes(*head2);
+        if u == t_false || u == t_true {
+            self.pos += 2;
+            return Some(u == t_true);
         }
         None
     }
@@ -2438,24 +2392,21 @@ impl<'a> Decoder<'a> {
     /// Reads the next raw tag `(field_num << 4) | wire_type`, or `Ok(None)` at clean EOF.
     #[inline(always)]
     pub fn next_raw_tag(&mut self) -> Result<Option<u64>> {
-        let n = self.data.len();
-        if self.pos >= n {
+        let Some(tail) = self.data.get(self.pos..) else {
             return Ok(None);
-        }
-        // SAFETY: `self.pos < n`.
-        let b0 = unsafe { *self.data.get_unchecked(self.pos) };
+        };
+        let Some(&b0) = tail.first() else {
+            return Ok(None);
+        };
         if (b0 & 1) != 0 {
             self.pos += 1;
             return Ok(Some(u64::from(b0 >> 1)));
         }
-        if (b0 & 2) != 0 && n - self.pos >= 2 {
-            // SAFETY: `n - self.pos >= 2`.
-            let u = unsafe {
-                core::ptr::read_unaligned(self.data.as_ptr().add(self.pos).cast::<u16>())
-            }
-            .to_le();
+        if (b0 & 2) != 0
+            && let Some(head2) = tail.first_chunk::<2>()
+        {
             self.pos += 2;
-            return Ok(Some(u64::from(u >> 2)));
+            return Ok(Some(u64::from(u16::from_le_bytes(*head2) >> 2)));
         }
         self.next_raw_tag_slow()
     }
@@ -2475,23 +2426,20 @@ impl<'a> Decoder<'a> {
     /// Reads the next `(field_num, wire_type)` pair, or `Ok(None)` at clean EOF.
     #[inline(always)]
     pub fn next_tag(&mut self) -> Result<Option<(u32, u8)>> {
-        let n = self.data.len();
-        if self.pos >= n {
+        let Some(tail) = self.data.get(self.pos..) else {
             return Ok(None);
-        }
-        // SAFETY: `self.pos < n`.
-        let b0 = unsafe { *self.data.get_unchecked(self.pos) };
+        };
+        let Some(&b0) = tail.first() else {
+            return Ok(None);
+        };
         if (b0 & 1) != 0 {
             self.pos += 1;
             return Ok(Some((u32::from(b0 >> 5), (b0 >> 1) & 0x0F)));
         }
-        if (b0 & 2) != 0 && n - self.pos >= 2 {
-            // SAFETY: `n - self.pos >= 2`.
-            let u = unsafe {
-                core::ptr::read_unaligned(self.data.as_ptr().add(self.pos).cast::<u16>())
-            }
-            .to_le()
-                >> 2;
+        if (b0 & 2) != 0
+            && let Some(head2) = tail.first_chunk::<2>()
+        {
+            let u = u16::from_le_bytes(*head2) >> 2;
             self.pos += 2;
             return Ok(Some((u32::from(u >> 4), (u & 0x0F) as u8)));
         }
@@ -2518,31 +2466,25 @@ impl<'a> Decoder<'a> {
     /// Reads a 4-byte little-endian `u32`.
     #[inline(always)]
     pub fn read_fixed32(&mut self) -> Result<u32> {
-        let n = self.data.len();
-        if n.saturating_sub(self.pos) < 4 {
-            return Err(cold_parse_err("truncated fixed32"));
-        }
-        // SAFETY: `n - self.pos >= 4`, so 4 bytes at `self.pos` are in bounds.
-        let val =
-            unsafe { core::ptr::read_unaligned(self.data.as_ptr().add(self.pos).cast::<u32>()) }
-                .to_le();
+        let head4 = self
+            .data
+            .get(self.pos..)
+            .and_then(|s| s.first_chunk::<4>())
+            .ok_or_else(|| cold_parse_err("truncated fixed32"))?;
         self.pos += 4;
-        Ok(val)
+        Ok(u32::from_le_bytes(*head4))
     }
 
     /// Reads an 8-byte little-endian `u64`.
     #[inline(always)]
     pub fn read_fixed64(&mut self) -> Result<u64> {
-        let n = self.data.len();
-        if n.saturating_sub(self.pos) < 8 {
-            return Err(cold_parse_err("truncated fixed64"));
-        }
-        // SAFETY: `n - self.pos >= 8`, so 8 bytes at `self.pos` are in bounds.
-        let val =
-            unsafe { core::ptr::read_unaligned(self.data.as_ptr().add(self.pos).cast::<u64>()) }
-                .to_le();
+        let head8 = self
+            .data
+            .get(self.pos..)
+            .and_then(|s| s.first_chunk::<8>())
+            .ok_or_else(|| cold_parse_err("truncated fixed64"))?;
         self.pos += 8;
-        Ok(val)
+        Ok(u64::from_le_bytes(*head8))
     }
 
     /// Reads a 4-byte little-endian `i32`.
