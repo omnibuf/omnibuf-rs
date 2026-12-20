@@ -1,5 +1,5 @@
 [tools]
 buf = "1.76.0"
 just = "1.59.0"
-protobuf = "37.0"
+protobuf = "37.1"
 rust = "1.100.1"
