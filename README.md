@@ -9,11 +9,15 @@ Rust runtime, `#[derive(OmniBuf)]` proc macro, and Buf/Protobuf plugin for [Omni
 
 ## Install
 
-```toml
-# Default features: derive, buffa, prost
-omnibuf = "0.1"
+Default features (`derive`, `buffa`, `prost`):
 
-# Core wire codec, opaque splicing, and blind decode only (zero Protobuf deps)
+```toml
+omnibuf = "0.1"
+```
+
+Core wire codec, opaque splicing, and blind decode only (zero Protobuf deps):
+
+```toml
 omnibuf = { version = "0.1", default-features = false }
 ```
 
