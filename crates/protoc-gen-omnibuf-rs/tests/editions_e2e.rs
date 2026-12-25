@@ -444,71 +444,6 @@ fn real_protoc_negative_editions_rejections() {
     type NegativeCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a str);
     let cases: &[NegativeCase<'_>] = &[
         (
-            "closed_file_enum",
-            &[(
-                "closed_file.proto",
-                r#"
-edition = "2023";
-package neg.cf;
-option features.enum_type = CLOSED;
-enum Bad {
-  BAD_ZERO = 0;
-}
-message M { Bad b = 1; }
-"#,
-            )],
-            "closed_file.proto",
-            "CLOSED",
-        ),
-        (
-            "closed_nested_enum",
-            &[(
-                "closed_nested.proto",
-                r#"
-edition = "2024";
-package neg.cn;
-message M {
-  enum Inner {
-    option features.enum_type = CLOSED;
-    INNER_ZERO = 0;
-  }
-  Inner i = 1;
-}
-"#,
-            )],
-            "closed_nested.proto",
-            "CLOSED",
-        ),
-        (
-            "imported_proto2_closed_enum",
-            &[
-                (
-                    "legacy_enum.proto",
-                    r#"
-syntax = "proto2";
-package neg.p2;
-enum LegacyClosed {
-  LEGACY_ZERO = 0;
-  LEGACY_ONE = 1;
-}
-"#,
-                ),
-                (
-                    "uses_legacy.proto",
-                    r#"
-edition = "2026";
-package neg.edp2;
-import "legacy_enum.proto";
-export message UsesLegacy {
-  neg.p2.LegacyClosed e = 1;
-}
-"#,
-                ),
-            ],
-            "uses_legacy.proto",
-            "CLOSED",
-        ),
-        (
             "legacy_required",
             &[(
                 "req.proto",
@@ -585,55 +520,6 @@ export message M {
             "utf8_validation",
         ),
         (
-            "nonzero_default_int",
-            &[(
-                "def_int.proto",
-                r#"
-edition = "2023";
-package neg.d1;
-message M {
-  int32 retries = 1 [default = 3];
-}
-"#,
-            )],
-            "def_int.proto",
-            "default",
-        ),
-        (
-            "nonzero_default_enum",
-            &[(
-                "def_enum.proto",
-                r#"
-edition = "2024";
-package neg.d2;
-enum Mode {
-  MODE_UNSPECIFIED = 0;
-  MODE_FAST = 1;
-}
-message M {
-  Mode mode = 1 [default = MODE_FAST];
-}
-"#,
-            )],
-            "def_enum.proto",
-            "default",
-        ),
-        (
-            "nonzero_default_string",
-            &[(
-                "def_str.proto",
-                r#"
-edition = "2026";
-package neg.d3;
-export message M {
-  string name = 1 [default = "guest"];
-}
-"#,
-            )],
-            "def_str.proto",
-            "default",
-        ),
-        (
             "non_option_extension",
             &[(
                 "ext.proto",
@@ -670,7 +556,7 @@ extend Extendable {
         );
     }
 
-    // Sanity-check: synthetic enum with CLOSED enum referenced in map value is also rejected.
+    // Synthetic CLOSED enum referenced in map value is now accepted and encodes as i32 WireSint.
     let closed_p2_file = FileDescriptorProto {
         name: Some("p2.proto".to_owned()),
         package: Some("p2".to_owned()),
@@ -678,8 +564,8 @@ extend Extendable {
         enum_type: vec![EnumDescriptorProto {
             name: Some("ClosedE".to_owned()),
             value: vec![EnumValueDescriptorProto {
-                name: Some("ZERO".to_owned()),
-                number: Some(0),
+                name: Some("FIRST".to_owned()),
+                number: Some(7),
                 options: None,
             }],
             ..Default::default()
@@ -749,10 +635,12 @@ extend Extendable {
     let resp_bytes = generate_request_bytes(&req).expect("generate_request_bytes");
     let (resp, _, _) = decode_raw_response_editions(&resp_bytes);
     assert!(
-        resp.error.as_deref().is_some_and(|e| e.contains("CLOSED")),
-        "expected CLOSED enum rejection on map value, got: {:?}",
+        resp.error.is_none(),
+        "expected CLOSED enum map value to succeed, got: {:?}",
         resp.error
     );
+    let src = resp.file[0].content.as_deref().unwrap();
+    assert!(src.contains("pub m: ::std::collections::HashMap<::std::string::String, i32>"));
 }
 
 #[test]
@@ -1491,5 +1379,516 @@ fn main() {
     assert!(
         String::from_utf8_lossy(&run_out.stdout).contains("EDITIONS_E2E_OK"),
         "expected EDITIONS_E2E_OK marker"
+    );
+}
+
+#[test]
+fn real_protoc_editions_closed_enums_and_nonzero_defaults_e2e() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let omnibuf_crate = workspace_root.join("crates/omnibuf");
+
+    let tmp = TempDir::new("closed_defaults_e2e");
+    let proto_dir = tmp.path().join("proto");
+    let gen_dir = tmp.path().join("src/generated");
+    let desc_dir = tmp.path().join("desc");
+    fs::create_dir_all(&proto_dir).unwrap();
+    fs::create_dir_all(&gen_dir).unwrap();
+    fs::create_dir_all(&desc_dir).unwrap();
+
+    // Imported proto2 closed enum with non-zero first enumerator.
+    fs::write(
+        proto_dir.join("legacy_closed.proto"),
+        r#"syntax = "proto2";
+package legacy.v1;
+
+enum LegacyCode {
+  LEGACY_FIRST = 100;
+  LEGACY_ZERO = 0;
+  LEGACY_NEG = -5;
+}
+"#,
+    )
+    .unwrap();
+
+    // Edition 2023 file-level CLOSED enum + nested CLOSED enum + imported proto2 CLOSED enum +
+    // non-zero defaults across every scalar and enum type (including -0.0, inf, -inf, nan,
+    // escaped UTF-8 strings, and C-escaped raw bytes).
+    fs::write(
+        proto_dir.join("closed_defaults.proto"),
+        r#"edition = "2023";
+package cd.v1;
+
+import "legacy_closed.proto";
+
+enum FileClosed {
+  option features.enum_type = CLOSED;
+  FILE_FIRST = 7;
+  FILE_SECOND = 8;
+  FILE_NEG = -3;
+}
+
+enum ClosedMapVal {
+  option features.enum_type = CLOSED;
+  CLOSED_MAP_ZERO = 0;
+  CLOSED_MAP_ONE = 1;
+}
+
+enum OpenKind {
+  OPEN_ZERO = 0;
+  OPEN_ALT = 11;
+}
+
+message DefaultsAndClosed {
+  enum NestedClosed {
+    option features.enum_type = CLOSED;
+    NESTED_START = 42;
+    NESTED_NEXT = 43;
+  }
+
+  bool def_bool = 1 [default = true];
+  int32 def_i32 = 2 [default = -42];
+  int64 def_i64 = 3 [default = -9223372036854775808];
+  uint32 def_u32 = 4 [default = 4294967295];
+  uint64 def_u64 = 5 [default = 18446744073709551615];
+  sint32 def_s32 = 6 [default = -2147483648];
+  sint64 def_s64 = 7 [default = 9876543210];
+  fixed32 def_fx32 = 8 [default = 77];
+  fixed64 def_fx64 = 9 [default = 88];
+  sfixed32 def_sfx32 = 10 [default = -123];
+  sfixed64 def_sfx64 = 11 [default = -456];
+  float def_f32 = 12 [default = 3.14159];
+  float def_f32_neg_zero = 13 [default = -0.0];
+  float def_f32_inf = 14 [default = inf];
+  float def_f32_neg_inf = 15 [default = -inf];
+  float def_f32_nan = 16 [default = nan];
+  double def_f64 = 17 [default = -2.71828];
+  double def_f64_neg_zero = 18 [default = -0.0];
+  double def_f64_inf = 19 [default = inf];
+  double def_f64_neg_inf = 20 [default = -inf];
+  double def_f64_nan = 21 [default = nan];
+  string def_str = 22 [default = "line1\nline2\t\"q\"\\é🦀"];
+  bytes def_bytes = 23 [default = "\x00\x01\xff\n\"\\\007\377a"];
+  OpenKind def_open_enum = 24 [default = OPEN_ALT];
+  FileClosed closed_first = 25;
+  FileClosed closed_explicit = 26 [default = FILE_NEG];
+  NestedClosed nested_closed = 27;
+  legacy.v1.LegacyCode imported_closed = 28;
+  repeated FileClosed closed_list = 29;
+  map<string, ClosedMapVal> closed_map = 30;
+}
+
+message ClosedOneof {
+  oneof pick {
+    FileClosed closed_arm = 1;
+    legacy.v1.LegacyCode legacy_arm = 2;
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // Edition 2026 file-level option features.enum_type = CLOSED + non-zero defaults.
+    fs::write(
+        proto_dir.join("closed_2026.proto"),
+        r#"edition = "2026";
+package cd26.v1;
+
+option features.enum_type = CLOSED;
+
+export enum Mode26 {
+  MODE26_INIT = 5;
+  MODE26_RUN = 6;
+}
+
+export enum Mode26MapVal {
+  MODE26_MAP_ZERO = 0;
+  MODE26_MAP_ONE = 1;
+}
+
+export message Cfg26 {
+  Mode26 mode = 1;
+  double threshold = 2 [default = -0.0];
+  repeated Mode26 history = 3;
+  map<string, Mode26MapVal> by_name = 4;
+}
+"#,
+    )
+    .unwrap();
+
+    let out = run_protoc_plugin(
+        &proto_dir,
+        &gen_dir,
+        &[
+            "legacy_closed.proto",
+            "closed_defaults.proto",
+            "closed_2026.proto",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "protoc plugin failed on closed/defaults schemas:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = run_protoc_fds(
+        &proto_dir,
+        &desc_dir.join("closed_defaults.pb"),
+        &["closed_defaults.proto", "closed_2026.proto"],
+    );
+
+    let cargo_toml = format!(
+        r#"[package]
+name = "editions-closed-defaults-runner"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+omnibuf = {{ path = {:?} }}
+buffa-descriptor = {{ version = "0.9", features = ["reflect", "std"] }}
+"#,
+        omnibuf_crate
+    );
+    fs::write(tmp.path().join("Cargo.toml"), cargo_toml).unwrap();
+    fs::copy(
+        workspace_root.join("Cargo.lock"),
+        tmp.path().join("Cargo.lock"),
+    )
+    .unwrap();
+
+    fs::write(
+        tmp.path().join("src/main.rs"),
+        r#"#![allow(dead_code)]
+
+mod generated {
+    pub mod legacy_closed_omnibuf;
+    pub mod closed_defaults_omnibuf;
+    pub mod closed_2026_omnibuf;
+}
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use buffa_descriptor::{
+    DescriptorPool, DynamicMessage, MapKey, MapValue, ReflectMessage, ReflectMessageMut, Value,
+};
+use generated::closed_2026_omnibuf::{Cfg26, Cfg26Borrowed, Mode26, OpaqueCfg26};
+use generated::closed_defaults_omnibuf::{
+    ClosedMapVal, ClosedOneof, ClosedOneofPick, DefaultsAndClosed, DefaultsAndClosedBorrowed,
+    DefaultsAndClosedNestedClosed, FileClosed, OpaqueDefaultsAndClosed, OpenKind,
+};
+use generated::legacy_closed_omnibuf::LegacyCode;
+use omnibuf::buffa_codec::{
+    decode_buffa_dynamic, encode_buffa_dynamic, get_buffa_field_or_default,
+};
+use omnibuf::{DecodeBorrowed, EncodeOptions, Message};
+
+fn main() {
+    let want_str = "line1\nline2\t\"q\"\\é🦀";
+    let want_bytes: &[u8] = &[0x00, 0x01, 0xff, b'\n', b'"', b'\\', 0x07, 0xff, b'a'];
+
+    // 1. Absent fields resolve to declared defaults across Owned, Borrowed, Opaque, and buffa_codec.
+    let absent = DefaultsAndClosed::default();
+    assert!(!absent.has_def_bool());
+    assert!(absent.get_def_bool());
+    assert_eq!(absent.get_def_i32(), -42);
+    assert_eq!(absent.get_def_i64(), i64::MIN);
+    assert_eq!(absent.get_def_u32(), u32::MAX);
+    assert_eq!(absent.get_def_u64(), u64::MAX);
+    assert_eq!(absent.get_def_s32(), i32::MIN);
+    assert_eq!(absent.get_def_s64(), 9_876_543_210);
+    assert_eq!(absent.get_def_fx32(), 77);
+    assert_eq!(absent.get_def_fx64(), 88);
+    assert_eq!(absent.get_def_sfx32(), -123);
+    assert_eq!(absent.get_def_sfx64(), -456);
+    assert_eq!(absent.get_def_f32().to_bits(), (3.14159_f32).to_bits());
+    assert_eq!(absent.get_def_f32_neg_zero().to_bits(), (-0.0_f32).to_bits());
+    assert!(absent.get_def_f32_inf().is_infinite() && absent.get_def_f32_inf().is_sign_positive());
+    assert!(
+        absent.get_def_f32_neg_inf().is_infinite()
+            && absent.get_def_f32_neg_inf().is_sign_negative()
+    );
+    assert!(absent.get_def_f32_nan().is_nan());
+    assert_eq!(absent.get_def_f64().to_bits(), (-2.71828_f64).to_bits());
+    assert_eq!(absent.get_def_f64_neg_zero().to_bits(), (-0.0_f64).to_bits());
+    assert!(absent.get_def_f64_inf().is_infinite() && absent.get_def_f64_inf().is_sign_positive());
+    assert!(
+        absent.get_def_f64_neg_inf().is_infinite()
+            && absent.get_def_f64_neg_inf().is_sign_negative()
+    );
+    assert!(absent.get_def_f64_nan().is_nan());
+    assert_eq!(absent.get_def_str(), want_str);
+    assert_eq!(absent.get_def_bytes(), want_bytes);
+    assert_eq!(absent.get_def_open_enum(), OpenKind::OpenAlt as i32);
+    assert_eq!(absent.get_closed_first(), FileClosed::FileFirst as i32);
+    assert_eq!(absent.get_closed_explicit(), FileClosed::FileNeg as i32);
+    assert_eq!(
+        absent.get_nested_closed(),
+        DefaultsAndClosedNestedClosed::NestedStart as i32
+    );
+    assert_eq!(absent.get_imported_closed(), LegacyCode::LegacyFirst as i32);
+
+    let wire_absent = absent.marshal_omnibuf();
+    let b_absent = DefaultsAndClosedBorrowed::from_omnibuf_borrowed(&wire_absent).unwrap();
+    assert!(!b_absent.has_def_bool());
+    assert!(b_absent.get_def_bool());
+    assert_eq!(b_absent.get_def_i32(), -42);
+    assert_eq!(b_absent.get_def_f32_neg_zero().to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(b_absent.get_def_f64_neg_zero().to_bits(), (-0.0_f64).to_bits());
+    assert!(b_absent.get_def_f32_nan().is_nan());
+    assert!(b_absent.get_def_f64_nan().is_nan());
+    assert_eq!(b_absent.get_def_str(), want_str);
+    assert_eq!(b_absent.get_def_bytes(), want_bytes);
+    assert_eq!(b_absent.get_closed_first(), 7);
+    assert_eq!(b_absent.get_closed_explicit(), -3);
+    assert_eq!(b_absent.get_nested_closed(), 42);
+    assert_eq!(b_absent.get_imported_closed(), 100);
+
+    let mut op_absent = OpaqueDefaultsAndClosed::try_new(&wire_absent).unwrap();
+    assert!(!op_absent.has_def_bool());
+    assert!(op_absent.get_def_bool());
+    assert_eq!(op_absent.get_def_i32(), -42);
+    assert_eq!(op_absent.get_def_i64(), i64::MIN);
+    assert_eq!(op_absent.get_def_u32(), u32::MAX);
+    assert_eq!(op_absent.get_def_u64(), u64::MAX);
+    assert_eq!(op_absent.get_def_f32_neg_zero().to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(op_absent.get_def_f64_neg_zero().to_bits(), (-0.0_f64).to_bits());
+    assert!(op_absent.get_def_f32_inf().is_infinite() && op_absent.get_def_f32_inf().is_sign_positive());
+    assert!(op_absent.get_def_f64_neg_inf().is_infinite() && op_absent.get_def_f64_neg_inf().is_sign_negative());
+    assert!(op_absent.get_def_f32_nan().is_nan());
+    assert!(op_absent.get_def_f64_nan().is_nan());
+    assert_eq!(op_absent.get_def_str(), want_str);
+    assert_eq!(op_absent.get_def_bytes(), want_bytes);
+    assert_eq!(op_absent.get_def_open_enum(), 11);
+    assert_eq!(op_absent.get_closed_first(), 7);
+    assert_eq!(op_absent.get_closed_explicit(), -3);
+    assert_eq!(op_absent.get_nested_closed(), 42);
+    assert_eq!(op_absent.get_imported_closed(), 100);
+
+    // 2. Present fields equal to declared default AND present explicit zeros/+0.0 are emitted.
+    let explicit_defaults = DefaultsAndClosed {
+        def_bool: Some(true),
+        def_i32: Some(-42),
+        def_f32_neg_zero: Some(-0.0),
+        def_f64_neg_zero: Some(-0.0),
+        def_str: Some(want_str.to_owned()),
+        def_bytes: Some(want_bytes.to_vec()),
+        closed_first: Some(7),
+        nested_closed: Some(42),
+        imported_closed: Some(100),
+        ..Default::default()
+    };
+    let wire_defaults = explicit_defaults.marshal_omnibuf();
+    assert_ne!(wire_defaults, wire_absent);
+    let rt_defaults = DefaultsAndClosed::from_omnibuf(&wire_defaults).unwrap();
+    assert_eq!(rt_defaults, explicit_defaults);
+    assert!(rt_defaults.has_def_bool());
+    assert!(rt_defaults.has_closed_first());
+    assert_eq!(rt_defaults.get_def_f32_neg_zero().to_bits(), (-0.0_f32).to_bits());
+
+    let explicit_zeros = DefaultsAndClosed {
+        def_bool: Some(false),
+        def_i32: Some(0),
+        def_f32_neg_zero: Some(0.0),
+        def_f64_neg_zero: Some(0.0),
+        def_f32_nan: Some(0.0),
+        def_f64_nan: Some(0.0),
+        def_str: Some(String::new()),
+        def_bytes: Some(Vec::new()),
+        def_open_enum: Some(0),
+        closed_first: Some(0),
+        closed_explicit: Some(0),
+        nested_closed: Some(0),
+        imported_closed: Some(0),
+        ..Default::default()
+    };
+    let wire_zeros = explicit_zeros.marshal_omnibuf();
+    assert_ne!(wire_zeros, wire_absent);
+    let rt_zeros = DefaultsAndClosed::from_omnibuf(&wire_zeros).unwrap();
+    assert!(rt_zeros.has_def_bool());
+    assert!(!rt_zeros.get_def_bool());
+    assert_eq!(rt_zeros.get_def_i32(), 0);
+    assert_eq!(rt_zeros.get_def_f32_neg_zero().to_bits(), 0);
+    assert_eq!(rt_zeros.get_def_f64_neg_zero().to_bits(), 0);
+    assert_eq!(rt_zeros.get_def_f32_nan().to_bits(), 0);
+    assert_eq!(rt_zeros.get_def_str(), "");
+    assert_eq!(rt_zeros.get_def_bytes(), &[]);
+    assert_eq!(rt_zeros.get_closed_first(), 0);
+    assert_eq!(rt_zeros.get_nested_closed(), 0);
+    assert_eq!(rt_zeros.get_imported_closed(), 0);
+
+    // Opaque splicing: set explicit zero / +0.0 -> emitted; then clear back to None -> default.
+    op_absent.set_def_f64_neg_zero(Some(0.0));
+    op_absent.set_closed_first(Some(0));
+    assert!(op_absent.has_def_f64_neg_zero());
+    assert_eq!(op_absent.get_def_f64_neg_zero().to_bits(), 0);
+    assert!(op_absent.has_closed_first());
+    assert_eq!(op_absent.get_closed_first(), 0);
+    let spliced_zero = op_absent.try_marshal().unwrap();
+    let rt_sp = DefaultsAndClosed::from_omnibuf(&spliced_zero).unwrap();
+    assert_eq!(rt_sp.def_f64_neg_zero.map(f64::to_bits), Some(0));
+    assert_eq!(rt_sp.closed_first, Some(0));
+
+    let mut op_clear = OpaqueDefaultsAndClosed::try_new(&spliced_zero).unwrap();
+    op_clear.set_def_f64_neg_zero(None);
+    op_clear.set_closed_first(None);
+    assert!(!op_clear.has_def_f64_neg_zero());
+    assert_eq!(op_clear.get_def_f64_neg_zero().to_bits(), (-0.0_f64).to_bits());
+    assert!(!op_clear.has_closed_first());
+    assert_eq!(op_clear.get_closed_first(), 7);
+    let cleared_wire = op_clear.try_marshal().unwrap();
+    let rt_cleared = DefaultsAndClosed::from_omnibuf(&cleared_wire).unwrap();
+    assert_eq!(rt_cleared.def_f64_neg_zero, None);
+    assert_eq!(rt_cleared.closed_first, None);
+
+    // 3. Replace mode resets absent fields back to declared defaults.
+    let mut dirty = explicit_zeros.clone();
+    dirty.unmarshal_omnibuf(&wire_absent).unwrap();
+    assert!(!dirty.has_def_bool());
+    assert!(dirty.get_def_bool());
+    assert_eq!(dirty.get_def_i32(), -42);
+    assert_eq!(dirty.get_def_f64_neg_zero().to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(dirty.get_closed_first(), 7);
+    assert_eq!(dirty.get_imported_closed(), 100);
+
+    // 4. Unknown numeric values on CLOSED enums round-trip in Tier 1 & Tier 2 DynamicMessage.
+    let mut closed_map = HashMap::new();
+    closed_map.insert("known".to_owned(), ClosedMapVal::ClosedMapOne as i32);
+    closed_map.insert("unknown".to_owned(), 999);
+    let with_unknowns = DefaultsAndClosed {
+        closed_first: Some(777),
+        nested_closed: Some(-99),
+        imported_closed: Some(555),
+        closed_list: vec![7, 999, -3, -888],
+        closed_map,
+        ..Default::default()
+    };
+    let wire_unk = with_unknowns.marshal_omnibuf();
+    let rt_unk = DefaultsAndClosed::from_omnibuf(&wire_unk).unwrap();
+    assert_eq!(rt_unk, with_unknowns);
+
+    let oneof_unk = ClosedOneof {
+        pick: Some(ClosedOneofPick::ClosedArm(888)),
+    };
+    assert_eq!(
+        ClosedOneof::from_omnibuf(&oneof_unk.marshal_omnibuf()).unwrap(),
+        oneof_unk
+    );
+
+    // 5. Cross-tier byte-for-byte wire equivalence + buffa_codec default resolution.
+    let pool = Arc::new(DescriptorPool::decode(include_bytes!("../desc/closed_defaults.pb")).unwrap());
+    let md_idx = pool.message_index("cd.v1.DefaultsAndClosed").unwrap();
+    let md = pool.message(md_idx);
+
+    let mut dmsg = DynamicMessage::new(Arc::clone(&pool), md_idx);
+    decode_buffa_dynamic(&wire_unk, &mut dmsg).unwrap();
+    assert_eq!(
+        encode_buffa_dynamic(&dmsg, EncodeOptions::deterministic()).unwrap(),
+        wire_unk
+    );
+
+    // Replace mode on DynamicMessage resets absent fields so get_buffa_field_or_default resolves defaults.
+    decode_buffa_dynamic(&wire_absent, &mut dmsg).unwrap();
+    assert!(!dmsg.has(md.field_by_name("def_f64_neg_zero").unwrap()));
+    match get_buffa_field_or_default(&dmsg, md.field_by_name("def_f64_neg_zero").unwrap()).unwrap() {
+        Value::F64(v) => assert_eq!(v.to_bits(), (-0.0_f64).to_bits()),
+        other => panic!("expected F64(-0.0), got {other:?}"),
+    }
+    assert_eq!(
+        get_buffa_field_or_default(&dmsg, md.field_by_name("closed_first").unwrap()).unwrap(),
+        Value::EnumNumber(7)
+    );
+    assert_eq!(
+        get_buffa_field_or_default(&dmsg, md.field_by_name("nested_closed").unwrap()).unwrap(),
+        Value::EnumNumber(42)
+    );
+    assert_eq!(
+        get_buffa_field_or_default(&dmsg, md.field_by_name("imported_closed").unwrap()).unwrap(),
+        Value::EnumNumber(100)
+    );
+    assert_eq!(
+        get_buffa_field_or_default(&dmsg, md.field_by_name("def_bytes").unwrap()).unwrap(),
+        Value::Bytes(want_bytes.to_vec())
+    );
+    assert_eq!(
+        get_buffa_field_or_default(&dmsg, md.field_by_name("def_str").unwrap()).unwrap(),
+        Value::String(want_str.to_owned())
+    );
+
+    // 6. Edition 2026 file-level CLOSED enum & -0.0 default.
+    let cfg_absent = Cfg26::default();
+    assert_eq!(cfg_absent.get_mode(), Mode26::Mode26Init as i32);
+    assert_eq!(cfg_absent.get_threshold().to_bits(), (-0.0_f64).to_bits());
+    let cfg_wire_absent = cfg_absent.marshal_omnibuf();
+    let cfg_b = Cfg26Borrowed::from_omnibuf_borrowed(&cfg_wire_absent).unwrap();
+    assert_eq!(cfg_b.get_mode(), 5);
+    assert_eq!(cfg_b.get_threshold().to_bits(), (-0.0_f64).to_bits());
+    let cfg_op = OpaqueCfg26::try_new(&cfg_wire_absent).unwrap();
+    assert_eq!(cfg_op.get_mode(), 5);
+    assert_eq!(cfg_op.get_threshold().to_bits(), (-0.0_f64).to_bits());
+
+    let mut by_name = HashMap::new();
+    by_name.insert("x".to_owned(), 999);
+    let cfg_full = Cfg26 {
+        mode: Some(999),
+        threshold: Some(0.0),
+        history: vec![5, 6, -12],
+        by_name,
+    };
+    let cfg_wire = cfg_full.marshal_omnibuf();
+    let cfg_idx = pool.message_index("cd26.v1.Cfg26").unwrap();
+    let cfg_md = pool.message(cfg_idx);
+    let mut cfg_dyn = DynamicMessage::new(Arc::clone(&pool), cfg_idx);
+    cfg_dyn.set(cfg_md.field_by_name("mode").unwrap(), Value::EnumNumber(999));
+    cfg_dyn.set(cfg_md.field_by_name("threshold").unwrap(), Value::F64(0.0));
+    cfg_dyn.set(
+        cfg_md.field_by_name("history").unwrap(),
+        Value::List(vec![
+            Value::EnumNumber(5),
+            Value::EnumNumber(6),
+            Value::EnumNumber(-12),
+        ]),
+    );
+    cfg_dyn.set(
+        cfg_md.field_by_name("by_name").unwrap(),
+        Value::Map(MapValue::from_entries(vec![(
+            MapKey::String("x".into()),
+            Value::EnumNumber(999),
+        )])),
+    );
+    assert_eq!(
+        encode_buffa_dynamic(&cfg_dyn, EncodeOptions::deterministic()).unwrap(),
+        cfg_wire
+    );
+
+    println!("CLOSED_DEFAULTS_E2E_OK");
+}
+"#,
+    )
+    .unwrap();
+
+    let e2e_target_dir = workspace_root.join("target/editions-e2e-target");
+    let run_out = Command::new("cargo")
+        .arg("run")
+        .arg("--offline")
+        .arg("--manifest-path")
+        .arg(tmp.path().join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", &e2e_target_dir)
+        .output()
+        .expect("failed to invoke cargo run for closed/defaults E2E verification");
+
+    assert!(
+        run_out.status.success(),
+        "compiled closed/defaults E2E runner failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run_out.stdout).contains("CLOSED_DEFAULTS_E2E_OK"),
+        "expected CLOSED_DEFAULTS_E2E_OK marker"
     );
 }

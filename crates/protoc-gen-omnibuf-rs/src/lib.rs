@@ -40,12 +40,50 @@ struct RegisteredMsg {
     direct_opaque: bool,
 }
 
+#[derive(Clone)]
+struct EnumInfo {
+    rust_name: String,
+    first_value: i32,
+    values_by_name: HashMap<String, i32>,
+}
+
 #[derive(Default)]
 struct GlobalRegistry {
     map_entries: HashMap<String, MapEntryInfo>,
     messages: HashMap<String, RegisteredMsg>,
-    enums: HashMap<String, (String, String)>,
-    enum_zero_values: HashMap<String, HashSet<String>>,
+    enums: HashMap<String, EnumInfo>,
+}
+
+impl GlobalRegistry {
+    fn register_enum(&mut self, fq_enum: String, rust_name: String, e: &EnumDescriptorProto) {
+        let first_value = e.value.first().and_then(|v| v.number).unwrap_or(0);
+        let values_by_name: HashMap<String, i32> = e
+            .value
+            .iter()
+            .filter_map(|v| Some((v.name.clone()?, v.number.unwrap_or(0))))
+            .collect();
+        self.enums.insert(
+            fq_enum,
+            EnumInfo {
+                rust_name,
+                first_value,
+                values_by_name,
+            },
+        );
+    }
+
+    fn lookup_enum(&self, type_name: &str) -> Option<&EnumInfo> {
+        self.enums
+            .get(type_name)
+            .or_else(|| type_name.strip_prefix('.').and_then(|s| self.enums.get(s)))
+            .or_else(|| {
+                if type_name.starts_with('.') {
+                    None
+                } else {
+                    self.enums.get(&format!(".{type_name}"))
+                }
+            })
+    }
 }
 
 pub(crate) fn is_option_extendee(extendee: &str) -> bool {
@@ -63,14 +101,6 @@ pub(crate) fn is_option_extendee(extendee: &str) -> bool {
             | "google.protobuf.ExtensionRangeOptions"
             | "google.protobuf.FeatureSet"
     )
-}
-
-fn collect_enum_zero_values(e: &EnumDescriptorProto) -> HashSet<String> {
-    e.value
-        .iter()
-        .filter(|v| v.number == Some(0))
-        .filter_map(|v| v.name.clone())
-        .collect()
 }
 
 /// Executes code generation for a `protoc` [`CodeGeneratorRequest`].
@@ -146,9 +176,7 @@ fn build_registry(proto_files: &[FileDescriptorProto]) -> Result<GlobalRegistry,
             let ename = e.name.as_deref().unwrap_or("UnknownEnum");
             let rust_name = allocate_unique_type_name(&to_pascal_case(ename), &mut used_type_names);
             let fq_enum = format!("{pkg_prefix}.{ename}");
-            reg.enum_zero_values
-                .insert(fq_enum.clone(), collect_enum_zero_values(e));
-            reg.enums.insert(fq_enum, (file_name.to_owned(), rust_name));
+            reg.register_enum(fq_enum, rust_name, e);
         }
         // Reserve top-level message names first so nested messages never steal a top-level name.
         let mut top_names: Vec<String> = Vec::with_capacity(file.message_type.len());
@@ -285,10 +313,7 @@ fn collect_file_messages(
             let cand = format!("{rust_name}{}", to_pascal_case(ename));
             let enum_rust_name = allocate_unique_type_name(&cand, used_type_names);
             let fq_enum = format!("{fq}.{ename}");
-            reg.enum_zero_values
-                .insert(fq_enum.clone(), collect_enum_zero_values(e));
-            reg.enums
-                .insert(fq_enum, (file_name.to_owned(), enum_rust_name));
+            reg.register_enum(fq_enum, enum_rust_name, e);
         }
 
         collect_file_messages(
@@ -481,7 +506,7 @@ fn generate_file(file: &FileDescriptorProto, reg: &GlobalRegistry) -> Result<Fil
         let enum_rust_name = reg
             .enums
             .get(&fq)
-            .map(|(_, n)| n.clone())
+            .map(|ei| ei.rust_name.clone())
             .unwrap_or_else(|| sanitize_pascal_ident(&to_pascal_case(ename)));
         emit_enum(&mut code, &enum_rust_name, e);
     }
@@ -676,12 +701,112 @@ enum MapValKind {
 }
 
 #[derive(Clone)]
+enum ScalarDefault {
+    Bool(bool),
+    Uint32(u32),
+    Uint64(u64),
+    Sint32(i32),
+    Sint64(i64),
+    Float32(f32),
+    Float64(f64),
+    String(String),
+    Bytes(Vec<u8>),
+}
+
+impl ScalarDefault {
+    fn zero_for(s: ProtoScalar) -> Self {
+        match s {
+            ProtoScalar::Bool => Self::Bool(false),
+            ProtoScalar::Uint32 | ProtoScalar::Fixed32 => Self::Uint32(0),
+            ProtoScalar::Uint64 | ProtoScalar::Fixed64 => Self::Uint64(0),
+            ProtoScalar::Sint32 | ProtoScalar::Sfixed32 | ProtoScalar::Enum => Self::Sint32(0),
+            ProtoScalar::Sint64 | ProtoScalar::Sfixed64 => Self::Sint64(0),
+            ProtoScalar::Float32 => Self::Float32(0.0),
+            ProtoScalar::Float64 => Self::Float64(0.0),
+            ProtoScalar::String => Self::String(String::new()),
+            ProtoScalar::Bytes => Self::Bytes(Vec::new()),
+        }
+    }
+
+    fn rust_expr(&self) -> String {
+        match self {
+            Self::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+            Self::Uint32(v) => format!("{v}u32"),
+            Self::Uint64(v) => format!("{v}u64"),
+            Self::Sint32(v) => {
+                if *v == i32::MIN {
+                    "::core::primitive::i32::MIN".to_owned()
+                } else {
+                    format!("{v}i32")
+                }
+            }
+            Self::Sint64(v) => {
+                if *v == i64::MIN {
+                    "::core::primitive::i64::MIN".to_owned()
+                } else {
+                    format!("{v}i64")
+                }
+            }
+            Self::Float32(v) => {
+                if v.is_nan() {
+                    "::core::primitive::f32::NAN".to_owned()
+                } else if *v == f32::INFINITY {
+                    "::core::primitive::f32::INFINITY".to_owned()
+                } else if *v == f32::NEG_INFINITY {
+                    "::core::primitive::f32::NEG_INFINITY".to_owned()
+                } else if v.to_bits() == 0 {
+                    "0.0_f32".to_owned()
+                } else {
+                    format!(
+                        "::core::primitive::f32::from_bits(0x{:08x}u32)",
+                        v.to_bits()
+                    )
+                }
+            }
+            Self::Float64(v) => {
+                if v.is_nan() {
+                    "::core::primitive::f64::NAN".to_owned()
+                } else if *v == f64::INFINITY {
+                    "::core::primitive::f64::INFINITY".to_owned()
+                } else if *v == f64::NEG_INFINITY {
+                    "::core::primitive::f64::NEG_INFINITY".to_owned()
+                } else if v.to_bits() == 0 {
+                    "0.0_f64".to_owned()
+                } else {
+                    format!(
+                        "::core::primitive::f64::from_bits(0x{:016x}u64)",
+                        v.to_bits()
+                    )
+                }
+            }
+            Self::String(s) => format!("{s:?}"),
+            Self::Bytes(b) => {
+                if b.is_empty() {
+                    "&[]".to_owned()
+                } else {
+                    let mut out = String::from("&[");
+                    for (idx, byte) in b.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "0x{byte:02x}u8");
+                    }
+                    out.push(']');
+                    out
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct GenField {
     number: u32,
     proto_name: String,
     rust_ident: String,
     method_stem: String,
     kind: GenFieldKind,
+    default_value: Option<ScalarDefault>,
 }
 
 #[derive(Clone)]
@@ -748,6 +873,200 @@ fn is_reserved_opaque_stem(stem: &str) -> bool {
     )
 }
 
+fn parse_f32_default(s: &str, ctx: &str) -> Result<f32, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => Ok(f32::INFINITY),
+        "-inf" | "-infinity" => Ok(f32::NEG_INFINITY),
+        "nan" | "+nan" | "-nan" => Ok(f32::NAN),
+        _ => s
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("invalid float default {s:?} ({ctx})")),
+    }
+}
+
+fn parse_f64_default(s: &str, ctx: &str) -> Result<f64, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => Ok(f64::INFINITY),
+        "-inf" | "-infinity" => Ok(f64::NEG_INFINITY),
+        "nan" | "+nan" | "-nan" => Ok(f64::NAN),
+        _ => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("invalid double default {s:?} ({ctx})")),
+    }
+}
+
+fn unescape_c_bytes(s: &str, ctx: &str) -> Result<Vec<u8>, String> {
+    let src = s.as_bytes();
+    let len = src.len();
+    let mut dst = Vec::with_capacity(len);
+    let mut p = 0;
+    while p < len {
+        if src[p] != b'\\' {
+            dst.push(src[p]);
+            p += 1;
+            continue;
+        }
+        p += 1;
+        if p == len {
+            return Err(format!(
+                "invalid bytes default {s:?} ({ctx}): trailing '\\'"
+            ));
+        }
+        match src[p] {
+            b'a' => {
+                dst.push(0x07);
+                p += 1;
+            }
+            b'b' => {
+                dst.push(0x08);
+                p += 1;
+            }
+            b'f' => {
+                dst.push(0x0C);
+                p += 1;
+            }
+            b'n' => {
+                dst.push(0x0A);
+                p += 1;
+            }
+            b'r' => {
+                dst.push(0x0D);
+                p += 1;
+            }
+            b't' => {
+                dst.push(0x09);
+                p += 1;
+            }
+            b'v' => {
+                dst.push(0x0B);
+                p += 1;
+            }
+            b'\\' => {
+                dst.push(0x5C);
+                p += 1;
+            }
+            b'?' => {
+                dst.push(0x3F);
+                p += 1;
+            }
+            b'\'' => {
+                dst.push(0x27);
+                p += 1;
+            }
+            b'"' => {
+                dst.push(0x22);
+                p += 1;
+            }
+            b'0'..=b'7' => {
+                let mut octal = 0u32;
+                for _ in 0..3 {
+                    if p < len && (b'0'..=b'7').contains(&src[p]) {
+                        octal = octal * 8 + u32::from(src[p] - b'0');
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if octal > 255 {
+                    return Err(format!(
+                        "invalid bytes default {s:?} ({ctx}): octal escape \\{octal:o} out of range"
+                    ));
+                }
+                dst.push(octal as u8);
+            }
+            b'x' | b'X' => {
+                p += 1;
+                if p == len || !src[p].is_ascii_hexdigit() {
+                    return Err(format!(
+                        "invalid bytes default {s:?} ({ctx}): invalid hex escape"
+                    ));
+                }
+                let mut hex = 0u32;
+                while p < len {
+                    let Some(digit) = char::from(src[p]).to_digit(16) else {
+                        break;
+                    };
+                    hex = hex.saturating_mul(16).saturating_add(digit);
+                    p += 1;
+                }
+                if hex > 255 {
+                    return Err(format!(
+                        "invalid bytes default {s:?} ({ctx}): hex escape \\x{hex:x} out of range"
+                    ));
+                }
+                dst.push(hex as u8);
+            }
+            other => {
+                return Err(format!(
+                    "invalid bytes default {s:?} ({ctx}): unsupported escape \\{}",
+                    char::from(other)
+                ));
+            }
+        }
+    }
+    Ok(dst)
+}
+
+fn resolve_opt_scalar_default(
+    scalar: ProtoScalar,
+    type_name: Option<&str>,
+    default_value: Option<&str>,
+    reg: &GlobalRegistry,
+    ctx: &str,
+) -> Result<ScalarDefault, String> {
+    match scalar {
+        ProtoScalar::Enum => {
+            let enum_info = type_name.and_then(|tn| reg.lookup_enum(tn));
+            match default_value {
+                Some(def) if !def.is_empty() => {
+                    let num = enum_info
+                        .and_then(|ei| ei.values_by_name.get(def).copied())
+                        .ok_or_else(|| format!("unknown enum default value {def:?} ({ctx})"))?;
+                    Ok(ScalarDefault::Sint32(num))
+                }
+                _ => Ok(ScalarDefault::Sint32(
+                    enum_info.map_or(0, |ei| ei.first_value),
+                )),
+            }
+        }
+        other => {
+            let Some(def) = default_value else {
+                return Ok(ScalarDefault::zero_for(other));
+            };
+            match other {
+                ProtoScalar::Bool => match def {
+                    "true" => Ok(ScalarDefault::Bool(true)),
+                    "false" => Ok(ScalarDefault::Bool(false)),
+                    _ => Err(format!("invalid bool default {def:?} ({ctx})")),
+                },
+                ProtoScalar::Uint32 | ProtoScalar::Fixed32 => def
+                    .parse::<u32>()
+                    .map(ScalarDefault::Uint32)
+                    .map_err(|_| format!("invalid u32 default {def:?} ({ctx})")),
+                ProtoScalar::Uint64 | ProtoScalar::Fixed64 => def
+                    .parse::<u64>()
+                    .map(ScalarDefault::Uint64)
+                    .map_err(|_| format!("invalid u64 default {def:?} ({ctx})")),
+                ProtoScalar::Sint32 | ProtoScalar::Sfixed32 => def
+                    .parse::<i32>()
+                    .map(ScalarDefault::Sint32)
+                    .map_err(|_| format!("invalid i32 default {def:?} ({ctx})")),
+                ProtoScalar::Sint64 | ProtoScalar::Sfixed64 => def
+                    .parse::<i64>()
+                    .map(ScalarDefault::Sint64)
+                    .map_err(|_| format!("invalid i64 default {def:?} ({ctx})")),
+                ProtoScalar::Float32 => parse_f32_default(def, ctx).map(ScalarDefault::Float32),
+                ProtoScalar::Float64 => parse_f64_default(def, ctx).map(ScalarDefault::Float64),
+                ProtoScalar::String => Ok(ScalarDefault::String(def.to_owned())),
+                ProtoScalar::Bytes => unescape_c_bytes(def, ctx).map(ScalarDefault::Bytes),
+                ProtoScalar::Enum => unreachable!(),
+            }
+        }
+    }
+}
+
 fn is_zero_default_value(
     ftype: Type,
     type_name: Option<&str>,
@@ -769,8 +1088,9 @@ fn is_zero_default_value(
         | Type::Fixed64 => def == "0",
         Type::Float | Type::Double => def.parse::<f64>().is_ok_and(|v| v.to_bits() == 0),
         Type::Enum => type_name
-            .and_then(|tn| reg.enum_zero_values.get(tn))
-            .is_some_and(|zeros| zeros.contains(def)),
+            .and_then(|tn| reg.lookup_enum(tn))
+            .and_then(|ei| ei.values_by_name.get(def))
+            .is_some_and(|&v| v == 0),
         _ => false,
     }
 }
@@ -790,7 +1110,7 @@ fn emit_message(
         let enum_rust_name = reg
             .enums
             .get(&fq)
-            .map(|(_, n)| n.clone())
+            .map(|ei| ei.rust_name.clone())
             .unwrap_or_else(|| {
                 sanitize_pascal_ident(&format!("{rust_name}{}", to_pascal_case(ename)))
             });
@@ -812,17 +1132,17 @@ fn emit_message(
         let label = f.label();
         let ftype = f.r#type();
         let is_proto3_opt = f.proto3_optional.unwrap_or(false);
-        if let Some(def) = f.default_value.as_deref()
-            && !is_zero_default_value(ftype, f.type_name.as_deref(), def, reg)
-        {
-            return Err(format!(
-                "non-zero default values are not supported by OmniBuf ({rust_name}.{proto_name} = {def:?})"
-            ));
-        }
 
         if let Some(oneof_idx) = f.oneof_index
             && !is_proto3_opt
         {
+            if let Some(def) = f.default_value.as_deref()
+                && !is_zero_default_value(ftype, f.type_name.as_deref(), def, reg)
+            {
+                return Err(format!(
+                    "custom default values are not supported on oneof fields ({rust_name}.{proto_name} = {def:?})"
+                ));
+            }
             let oidx = usize::try_from(oneof_idx)
                 .map_err(|_| format!("invalid oneof_index on {rust_name}.{proto_name}"))?;
             let arm_kind = if ftype == Type::Message {
@@ -912,12 +1232,34 @@ fn emit_message(
             GenFieldKind::Scalar(ProtoScalar::from_proto_type(ftype)?)
         };
 
+        let field_ctx = format!("{rust_name}.{proto_name}");
+        let default_value = match &kind {
+            GenFieldKind::OptScalar(s) => Some(resolve_opt_scalar_default(
+                *s,
+                f.type_name.as_deref(),
+                f.default_value.as_deref(),
+                reg,
+                &field_ctx,
+            )?),
+            _ => {
+                if let Some(def) = f.default_value.as_deref()
+                    && !is_zero_default_value(ftype, f.type_name.as_deref(), def, reg)
+                {
+                    return Err(format!(
+                        "custom default values are only supported on explicit-presence scalar and enum fields ({field_ctx} = {def:?})"
+                    ));
+                }
+                None
+            }
+        };
+
         fields.push(GenField {
             number: fnum,
             proto_name,
             rust_ident,
             method_stem,
             kind,
+            default_value,
         });
     }
 
@@ -1029,6 +1371,9 @@ fn emit_message(
         "        <Self as ::omnibuf::Message>::decode_omnibuf(self, data)"
     );
     let _ = writeln!(code, "    }}");
+    for gf in &fields {
+        emit_owned_field_getters(code, gf);
+    }
     if has_child_messages(&fields, &oneofs) {
         let proto_short_name = desc.name.as_deref().unwrap_or(rust_name);
         let _ = writeln!(code);
@@ -2815,6 +3160,9 @@ fn emit_borrowed_view(
         "        <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)"
     );
     let _ = writeln!(code, "    }}");
+    for gf in fields {
+        emit_borrowed_field_getters(code, gf);
+    }
     let _ = writeln!(code, "}}\n");
 
     let _ = writeln!(
@@ -3312,6 +3660,104 @@ fn emit_opaque_view(code: &mut String, rust_name: &str, fields: &[GenField]) {
     let _ = writeln!(code, "}}\n");
 }
 
+fn emit_owned_field_getters(code: &mut String, gf: &GenField) {
+    let stem = &gf.method_stem;
+    let ident = &gf.rust_ident;
+    match &gf.kind {
+        GenFieldKind::OptScalar(s) => {
+            let def_expr = gf.default_value.as_ref().map_or_else(
+                || ScalarDefault::zero_for(*s).rust_expr(),
+                ScalarDefault::rust_expr,
+            );
+            let _ = writeln!(code);
+            let _ = writeln!(code, "    #[inline]");
+            let _ = writeln!(code, "    pub fn has_{stem}(&self) -> bool {{");
+            let _ = writeln!(code, "        self.{ident}.is_some()");
+            let _ = writeln!(code, "    }}");
+            let _ = writeln!(code, "    #[inline]");
+            match s {
+                ProtoScalar::String => {
+                    let _ = writeln!(code, "    pub fn get_{stem}(&self) -> &str {{");
+                    let _ = writeln!(
+                        code,
+                        "        self.{ident}.as_deref().unwrap_or({def_expr})"
+                    );
+                    let _ = writeln!(code, "    }}");
+                }
+                ProtoScalar::Bytes => {
+                    let _ = writeln!(code, "    pub fn get_{stem}(&self) -> &[u8] {{");
+                    let _ = writeln!(
+                        code,
+                        "        self.{ident}.as_deref().unwrap_or({def_expr})"
+                    );
+                    let _ = writeln!(code, "    }}");
+                }
+                _ => {
+                    let rty = s.rust_type();
+                    let _ = writeln!(code, "    pub fn get_{stem}(&self) -> {rty} {{");
+                    let _ = writeln!(code, "        self.{ident}.unwrap_or({def_expr})");
+                    let _ = writeln!(code, "    }}");
+                }
+            }
+        }
+        GenFieldKind::Scalar(s) => {
+            let _ = writeln!(code);
+            let _ = writeln!(code, "    #[inline]");
+            match s {
+                ProtoScalar::String => {
+                    let _ = writeln!(code, "    pub fn get_{stem}(&self) -> &str {{");
+                    let _ = writeln!(code, "        self.{ident}.as_str()");
+                    let _ = writeln!(code, "    }}");
+                }
+                ProtoScalar::Bytes => {
+                    let _ = writeln!(code, "    pub fn get_{stem}(&self) -> &[u8] {{");
+                    let _ = writeln!(code, "        self.{ident}.as_slice()");
+                    let _ = writeln!(code, "    }}");
+                }
+                _ => {
+                    let rty = s.rust_type();
+                    let _ = writeln!(code, "    pub fn get_{stem}(&self) -> {rty} {{");
+                    let _ = writeln!(code, "        self.{ident}");
+                    let _ = writeln!(code, "    }}");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn emit_borrowed_field_getters(code: &mut String, gf: &GenField) {
+    let stem = &gf.method_stem;
+    let ident = &gf.rust_ident;
+    match &gf.kind {
+        GenFieldKind::OptScalar(s) => {
+            let def_expr = gf.default_value.as_ref().map_or_else(
+                || ScalarDefault::zero_for(*s).rust_expr(),
+                ScalarDefault::rust_expr,
+            );
+            let _ = writeln!(code);
+            let _ = writeln!(code, "    #[inline]");
+            let _ = writeln!(code, "    pub fn has_{stem}(&self) -> bool {{");
+            let _ = writeln!(code, "        self.{ident}.is_some()");
+            let _ = writeln!(code, "    }}");
+            let _ = writeln!(code, "    #[inline]");
+            let rty = borrowed_scalar_type(*s);
+            let _ = writeln!(code, "    pub fn get_{stem}(&self) -> {rty} {{");
+            let _ = writeln!(code, "        self.{ident}.unwrap_or({def_expr})");
+            let _ = writeln!(code, "    }}");
+        }
+        GenFieldKind::Scalar(s) => {
+            let _ = writeln!(code);
+            let _ = writeln!(code, "    #[inline]");
+            let rty = borrowed_scalar_type(*s);
+            let _ = writeln!(code, "    pub fn get_{stem}(&self) -> {rty} {{");
+            let _ = writeln!(code, "        self.{ident}");
+            let _ = writeln!(code, "    }}");
+        }
+        _ => {}
+    }
+}
+
 fn emit_opaque_field_methods(code: &mut String, gf: &GenField) {
     let fnum = gf.number;
     let stem = &gf.method_stem;
@@ -3321,6 +3767,13 @@ fn emit_opaque_field_methods(code: &mut String, gf: &GenField) {
         GenFieldKind::Scalar(ProtoScalar::String)
         | GenFieldKind::OptScalar(ProtoScalar::String) => {
             let is_opt = matches!(gf.kind, GenFieldKind::OptScalar(_));
+            let def_expr = if is_opt {
+                gf.default_value
+                    .as_ref()
+                    .map_or_else(|| "\"\"".to_owned(), ScalarDefault::rust_expr)
+            } else {
+                "\"\"".to_owned()
+            };
             if is_opt {
                 let _ = writeln!(code, "    #[inline]");
                 let _ = writeln!(code, "    pub fn has_{stem}(&self) -> bool {{");
@@ -3342,18 +3795,18 @@ fn emit_opaque_field_methods(code: &mut String, gf: &GenField) {
             if is_opt {
                 let _ = writeln!(
                     code,
-                    "            return self.dirty_state.as_deref().and_then(|d| d.f_{stem}.as_deref()).unwrap_or(\"\");"
+                    "            return self.dirty_state.as_deref().and_then(|d| d.f_{stem}.as_deref()).unwrap_or({def_expr});"
                 );
             } else {
                 let _ = writeln!(
                     code,
-                    "            return self.dirty_state.as_deref().map_or(\"\", |d| d.f_{stem}.as_str());"
+                    "            return self.dirty_state.as_deref().map_or({def_expr}, |d| d.f_{stem}.as_str());"
                 );
             }
             let _ = writeln!(code, "        }}");
             let _ = writeln!(
                 code,
-                "        self.dir.read_str(&self.raw, {fnum}).unwrap_or(\"\")"
+                "        self.dir.read_str(&self.raw, {fnum}).unwrap_or({def_expr})"
             );
             let _ = writeln!(code, "    }}");
 
@@ -3376,6 +3829,13 @@ fn emit_opaque_field_methods(code: &mut String, gf: &GenField) {
         }
         GenFieldKind::Scalar(ProtoScalar::Bytes) | GenFieldKind::OptScalar(ProtoScalar::Bytes) => {
             let is_opt = matches!(gf.kind, GenFieldKind::OptScalar(_));
+            let def_expr = if is_opt {
+                gf.default_value
+                    .as_ref()
+                    .map_or_else(|| "&[]".to_owned(), ScalarDefault::rust_expr)
+            } else {
+                "&[]".to_owned()
+            };
             if is_opt {
                 let _ = writeln!(code, "    #[inline]");
                 let _ = writeln!(code, "    pub fn has_{stem}(&self) -> bool {{");
@@ -3397,18 +3857,18 @@ fn emit_opaque_field_methods(code: &mut String, gf: &GenField) {
             if is_opt {
                 let _ = writeln!(
                     code,
-                    "            return self.dirty_state.as_deref().and_then(|d| d.f_{stem}.as_deref()).unwrap_or(&[]);"
+                    "            return self.dirty_state.as_deref().and_then(|d| d.f_{stem}.as_deref()).unwrap_or({def_expr});"
                 );
             } else {
                 let _ = writeln!(
                     code,
-                    "            return self.dirty_state.as_deref().map_or(&[], |d| d.f_{stem}.as_slice());"
+                    "            return self.dirty_state.as_deref().map_or({def_expr}, |d| d.f_{stem}.as_slice());"
                 );
             }
             let _ = writeln!(code, "        }}");
             let _ = writeln!(
                 code,
-                "        self.dir.read_bytes(&self.raw, {fnum}).unwrap_or(&[])"
+                "        self.dir.read_bytes(&self.raw, {fnum}).unwrap_or({def_expr})"
             );
             let _ = writeln!(code, "    }}");
 
@@ -3432,6 +3892,14 @@ fn emit_opaque_field_methods(code: &mut String, gf: &GenField) {
         GenFieldKind::Scalar(s) | GenFieldKind::OptScalar(s) => {
             let is_opt = matches!(gf.kind, GenFieldKind::OptScalar(_));
             let rty = s.rust_type();
+            let def_expr = if is_opt {
+                gf.default_value.as_ref().map_or_else(
+                    || ScalarDefault::zero_for(*s).rust_expr(),
+                    ScalarDefault::rust_expr,
+                )
+            } else {
+                ScalarDefault::zero_for(*s).rust_expr()
+            };
             if is_opt {
                 let mask_expr = if *s == ProtoScalar::Bool {
                     "(1u16 << ::omnibuf::wire::WIRE_BOOL_FALSE) | (1u16 << ::omnibuf::wire::WIRE_BOOL_TRUE)".to_owned()
@@ -3454,37 +3922,41 @@ fn emit_opaque_field_methods(code: &mut String, gf: &GenField) {
             }
             let read_call = match s {
                 ProtoScalar::Uint32 => {
-                    format!("self.dir.read_uint(&self.raw, {fnum}).unwrap_or(0) as u32")
+                    format!(
+                        "self.dir.read_uint(&self.raw, {fnum}).map_or({def_expr}, |v| v as u32)"
+                    )
                 }
                 ProtoScalar::Uint64 => {
-                    format!("self.dir.read_uint(&self.raw, {fnum}).unwrap_or(0)")
+                    format!("self.dir.read_uint(&self.raw, {fnum}).unwrap_or({def_expr})")
                 }
                 ProtoScalar::Sint32 | ProtoScalar::Enum => {
-                    format!("self.dir.read_sint(&self.raw, {fnum}).unwrap_or(0) as i32")
+                    format!(
+                        "self.dir.read_sint(&self.raw, {fnum}).map_or({def_expr}, |v| v as i32)"
+                    )
                 }
                 ProtoScalar::Sint64 => {
-                    format!("self.dir.read_sint(&self.raw, {fnum}).unwrap_or(0)")
+                    format!("self.dir.read_sint(&self.raw, {fnum}).unwrap_or({def_expr})")
                 }
                 ProtoScalar::Bool => {
-                    format!("self.dir.read_bool(&self.raw, {fnum}).unwrap_or(false)")
+                    format!("self.dir.read_bool(&self.raw, {fnum}).unwrap_or({def_expr})")
                 }
                 ProtoScalar::Fixed32 => {
-                    format!("self.dir.read_fixed32(&self.raw, {fnum}).unwrap_or(0)")
+                    format!("self.dir.read_fixed32(&self.raw, {fnum}).unwrap_or({def_expr})")
                 }
                 ProtoScalar::Fixed64 => {
-                    format!("self.dir.read_fixed64(&self.raw, {fnum}).unwrap_or(0)")
+                    format!("self.dir.read_fixed64(&self.raw, {fnum}).unwrap_or({def_expr})")
                 }
                 ProtoScalar::Sfixed32 => {
-                    format!("self.dir.read_sfixed32(&self.raw, {fnum}).unwrap_or(0)")
+                    format!("self.dir.read_sfixed32(&self.raw, {fnum}).unwrap_or({def_expr})")
                 }
                 ProtoScalar::Sfixed64 => {
-                    format!("self.dir.read_sfixed64(&self.raw, {fnum}).unwrap_or(0)")
+                    format!("self.dir.read_sfixed64(&self.raw, {fnum}).unwrap_or({def_expr})")
                 }
                 ProtoScalar::Float32 => {
-                    format!("self.dir.read_float32(&self.raw, {fnum}).unwrap_or(0.0)")
+                    format!("self.dir.read_float32(&self.raw, {fnum}).unwrap_or({def_expr})")
                 }
                 ProtoScalar::Float64 => {
-                    format!("self.dir.read_float64(&self.raw, {fnum}).unwrap_or(0.0)")
+                    format!("self.dir.read_float64(&self.raw, {fnum}).unwrap_or({def_expr})")
                 }
                 ProtoScalar::String | ProtoScalar::Bytes => unreachable!(),
             };
@@ -3495,7 +3967,7 @@ fn emit_opaque_field_methods(code: &mut String, gf: &GenField) {
             if is_opt {
                 let _ = writeln!(
                     code,
-                    "            return self.dirty_state.as_deref().and_then(|d| d.f_{stem}).unwrap_or_default();"
+                    "            return self.dirty_state.as_deref().and_then(|d| d.f_{stem}).unwrap_or({def_expr});"
                 );
             } else {
                 let _ = writeln!(
@@ -3958,6 +4430,7 @@ fn emit_opaque_dirty_field(code: &mut String, gf: &GenField) {
         rust_ident: format!("f_{}", gf.method_stem),
         method_stem: gf.method_stem.clone(),
         kind: gf.kind.clone(),
+        default_value: gf.default_value.clone(),
     };
     emit_encode_stmt(code, &temp, "__dirty.", false);
 }

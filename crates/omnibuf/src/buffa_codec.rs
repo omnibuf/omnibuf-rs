@@ -141,7 +141,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use buffa::editions::{EnumType, FieldPresence, Utf8Validation};
+use buffa::editions::{FieldPresence, Utf8Validation};
 use buffa::{Enumeration as _, Message as BuffaMessage, MessageName, UnknownFieldData};
 use buffa_descriptor::features::{self, ResolvedFeatures};
 use buffa_descriptor::generated::descriptor::{
@@ -225,33 +225,293 @@ fn find_raw_message_in_file<'a>(
     Some((cur, feats))
 }
 
-fn is_buffa_zero_default(pool: &DescriptorPool, rf: &FieldDescriptorProto, def: &str) -> bool {
+fn parse_f32_default(s: &str, ctx: &str, is_encode: bool) -> Result<f32> {
+    let make_err = |msg: String| {
+        if is_encode {
+            Error::serialize(msg)
+        } else {
+            Error::parse(msg)
+        }
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => Ok(f32::INFINITY),
+        "-inf" | "-infinity" => Ok(f32::NEG_INFINITY),
+        "nan" | "+nan" | "-nan" => Ok(f32::NAN),
+        _ => s
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| make_err(format!("invalid float default {s:?} on {ctx}"))),
+    }
+}
+
+fn parse_f64_default(s: &str, ctx: &str, is_encode: bool) -> Result<f64> {
+    let make_err = |msg: String| {
+        if is_encode {
+            Error::serialize(msg)
+        } else {
+            Error::parse(msg)
+        }
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => Ok(f64::INFINITY),
+        "-inf" | "-infinity" => Ok(f64::NEG_INFINITY),
+        "nan" | "+nan" | "-nan" => Ok(f64::NAN),
+        _ => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| make_err(format!("invalid double default {s:?} on {ctx}"))),
+    }
+}
+
+fn unescape_c_escape_bytes(s: &str, ctx: &str, is_encode: bool) -> Result<Vec<u8>> {
+    let make_err = |msg: String| {
+        if is_encode {
+            Error::serialize(msg)
+        } else {
+            Error::parse(msg)
+        }
+    };
+    let src = s.as_bytes();
+    let len = src.len();
+    let mut dst = Vec::with_capacity(len);
+    let mut p = 0;
+    while p < len {
+        if src[p] != b'\\' {
+            dst.push(src[p]);
+            p += 1;
+            continue;
+        }
+        p += 1;
+        if p == len {
+            return Err(make_err(format!(
+                "invalid bytes default {s:?} on {ctx}: trailing '\\'"
+            )));
+        }
+        match src[p] {
+            b'a' => {
+                dst.push(0x07);
+                p += 1;
+            }
+            b'b' => {
+                dst.push(0x08);
+                p += 1;
+            }
+            b'f' => {
+                dst.push(0x0C);
+                p += 1;
+            }
+            b'n' => {
+                dst.push(0x0A);
+                p += 1;
+            }
+            b'r' => {
+                dst.push(0x0D);
+                p += 1;
+            }
+            b't' => {
+                dst.push(0x09);
+                p += 1;
+            }
+            b'v' => {
+                dst.push(0x0B);
+                p += 1;
+            }
+            b'\\' => {
+                dst.push(0x5C);
+                p += 1;
+            }
+            b'?' => {
+                dst.push(0x3F);
+                p += 1;
+            }
+            b'\'' => {
+                dst.push(0x27);
+                p += 1;
+            }
+            b'"' => {
+                dst.push(0x22);
+                p += 1;
+            }
+            b'0'..=b'7' => {
+                let mut octal = 0u32;
+                for _ in 0..3 {
+                    if p < len && (b'0'..=b'7').contains(&src[p]) {
+                        octal = octal * 8 + u32::from(src[p] - b'0');
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if octal > 255 {
+                    return Err(make_err(format!(
+                        "invalid bytes default {s:?} on {ctx}: octal escape \\{octal:o} out of range"
+                    )));
+                }
+                dst.push(octal as u8);
+            }
+            b'x' | b'X' => {
+                p += 1;
+                if p == len || !src[p].is_ascii_hexdigit() {
+                    return Err(make_err(format!(
+                        "invalid bytes default {s:?} on {ctx}: invalid hex escape"
+                    )));
+                }
+                let mut hex = 0u32;
+                while p < len {
+                    let Some(digit) = char::from(src[p]).to_digit(16) else {
+                        break;
+                    };
+                    hex = hex.saturating_mul(16).saturating_add(digit);
+                    p += 1;
+                }
+                if hex > 255 {
+                    return Err(make_err(format!(
+                        "invalid bytes default {s:?} on {ctx}: hex escape \\x{hex:x} out of range"
+                    )));
+                }
+                dst.push(hex as u8);
+            }
+            other => {
+                return Err(make_err(format!(
+                    "invalid bytes default {s:?} on {ctx}: unsupported escape \\{}",
+                    char::from(other)
+                )));
+            }
+        }
+    }
+    Ok(dst)
+}
+
+fn parse_buffa_raw_default(
+    pool: &DescriptorPool,
+    rf: &FieldDescriptorProto,
+    def: &str,
+    ctx: &str,
+    is_encode: bool,
+) -> Result<Value> {
+    let make_err = |msg: String| {
+        if is_encode {
+            Error::serialize(msg)
+        } else {
+            Error::parse(msg)
+        }
+    };
     match rf.r#type {
-        Some(ProtoType::TYPE_BOOL) => def == "false",
-        Some(ProtoType::TYPE_STRING | ProtoType::TYPE_BYTES) => def.is_empty(),
-        Some(
-            ProtoType::TYPE_INT32
-            | ProtoType::TYPE_INT64
-            | ProtoType::TYPE_SINT32
-            | ProtoType::TYPE_SINT64
-            | ProtoType::TYPE_SFIXED32
-            | ProtoType::TYPE_SFIXED64
-            | ProtoType::TYPE_UINT32
-            | ProtoType::TYPE_UINT64
-            | ProtoType::TYPE_FIXED32
-            | ProtoType::TYPE_FIXED64,
-        ) => def == "0",
-        Some(ProtoType::TYPE_FLOAT | ProtoType::TYPE_DOUBLE) => {
-            def.parse::<f64>().is_ok_and(|v| v.to_bits() == 0)
+        Some(ProtoType::TYPE_BOOL) => match def {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(make_err(format!("invalid bool default {def:?} on {ctx}"))),
+        },
+        Some(ProtoType::TYPE_INT32 | ProtoType::TYPE_SINT32 | ProtoType::TYPE_SFIXED32) => def
+            .parse::<i32>()
+            .map(Value::I32)
+            .map_err(|_| make_err(format!("invalid i32 default {def:?} on {ctx}"))),
+        Some(ProtoType::TYPE_INT64 | ProtoType::TYPE_SINT64 | ProtoType::TYPE_SFIXED64) => def
+            .parse::<i64>()
+            .map(Value::I64)
+            .map_err(|_| make_err(format!("invalid i64 default {def:?} on {ctx}"))),
+        Some(ProtoType::TYPE_UINT32 | ProtoType::TYPE_FIXED32) => def
+            .parse::<u32>()
+            .map(Value::U32)
+            .map_err(|_| make_err(format!("invalid u32 default {def:?} on {ctx}"))),
+        Some(ProtoType::TYPE_UINT64 | ProtoType::TYPE_FIXED64) => def
+            .parse::<u64>()
+            .map(Value::U64)
+            .map_err(|_| make_err(format!("invalid u64 default {def:?} on {ctx}"))),
+        Some(ProtoType::TYPE_FLOAT) => parse_f32_default(def, ctx, is_encode).map(Value::F32),
+        Some(ProtoType::TYPE_DOUBLE) => parse_f64_default(def, ctx, is_encode).map(Value::F64),
+        Some(ProtoType::TYPE_STRING) => Ok(Value::String(def.to_owned())),
+        Some(ProtoType::TYPE_BYTES) => {
+            unescape_c_escape_bytes(def, ctx, is_encode).map(Value::Bytes)
         }
         Some(ProtoType::TYPE_ENUM) => rf
             .type_name
             .as_deref()
             .and_then(|tn| pool.enum_by_name(tn))
             .and_then(|ed| ed.value_by_name(def))
-            .is_some_and(|ev| ev.number() == 0),
-        _ => false,
+            .map(|ev| Value::EnumNumber(ev.number()))
+            .ok_or_else(|| make_err(format!("unknown enum default {def:?} on {ctx}"))),
+        _ => Err(make_err(format!(
+            "unsupported default value {def:?} on {ctx}"
+        ))),
     }
+}
+
+/// Resolves the Protobuf default value for `fd` on `md`, honoring explicit `[default = ...]`
+/// options (including `-0.0`, `inf`, `-inf`, `nan`, escaped strings/bytes) and closed-enum
+/// first-enumerator defaults when absent.
+pub fn field_default_value(
+    pool: &Arc<DescriptorPool>,
+    md: &MessageDescriptor,
+    fd: &FieldDescriptor,
+) -> Result<Value> {
+    let raw_field = pool
+        .file_containing_symbol(md.full_name())
+        .and_then(|file| find_raw_message_in_file(file, md.full_name()))
+        .and_then(|(raw_md, _)| {
+            raw_md
+                .field
+                .iter()
+                .find(|rf| rf.number == Some(fd.number() as i32))
+        });
+
+    match fd.kind() {
+        FieldKind::Singular(SingularKind::Scalar(st)) => {
+            if fd.presence() == FieldPresence::Explicit
+                && let Some(rf) = raw_field
+                && let Some(def) = rf.default_value.as_deref()
+            {
+                let ctx = format!("{}.{}", md.full_name(), fd.name());
+                return parse_buffa_raw_default(pool, rf, def, &ctx, false);
+            }
+            Ok(match st {
+                ScalarType::Double => Value::F64(0.0),
+                ScalarType::Float => Value::F32(0.0),
+                ScalarType::Int64 | ScalarType::Sfixed64 | ScalarType::Sint64 => Value::I64(0),
+                ScalarType::Uint64 | ScalarType::Fixed64 => Value::U64(0),
+                ScalarType::Int32 | ScalarType::Sfixed32 | ScalarType::Sint32 => Value::I32(0),
+                ScalarType::Uint32 | ScalarType::Fixed32 => Value::U32(0),
+                ScalarType::Bool => Value::Bool(false),
+                ScalarType::String => Value::String(String::new()),
+                ScalarType::Bytes => Value::Bytes(Vec::new()),
+            })
+        }
+        FieldKind::Singular(SingularKind::Enum(eidx)) => {
+            if fd.presence() == FieldPresence::Explicit {
+                if let Some(rf) = raw_field
+                    && let Some(def) = rf.default_value.as_deref()
+                    && !def.is_empty()
+                {
+                    let ctx = format!("{}.{}", md.full_name(), fd.name());
+                    return parse_buffa_raw_default(pool, rf, def, &ctx, false);
+                }
+                let first = pool
+                    .enumeration(eidx)
+                    .values()
+                    .first()
+                    .map_or(0, |v| v.number());
+                return Ok(Value::EnumNumber(first));
+            }
+            Ok(Value::EnumNumber(0))
+        }
+        FieldKind::Singular(SingularKind::Message(midx)) => {
+            Ok(Value::Message(DynamicMessage::new(Arc::clone(pool), midx)))
+        }
+        FieldKind::List(_) => Ok(Value::List(Vec::new())),
+        FieldKind::Map { .. } => Ok(Value::Map(MapValue::new())),
+    }
+}
+
+/// Reads `fd` from `refl`, returning its present value or resolving absent explicit-presence
+/// scalar and enum fields to their declared `[default = ...]` or closed-enum first enumerator.
+pub fn get_buffa_field_or_default(
+    refl: &dyn ReflectMessage,
+    fd: &FieldDescriptor,
+) -> Result<Value> {
+    if refl.has(fd) {
+        return Ok(refl.get(fd).to_owned());
+    }
+    field_default_value(refl.pool(), refl.message_descriptor(), fd)
 }
 
 fn validate_buffa_message_for_omnibuf(
@@ -320,13 +580,6 @@ fn validate_buffa_message_for_omnibuf(
                 fd.name()
             )));
         }
-        if fd.enum_type() == Some(EnumType::Closed) {
-            return Err(make_err(format!(
-                "editions CLOSED enums are not supported by OmniBuf: {}.{}",
-                md.full_name(),
-                fd.name()
-            )));
-        }
     }
 
     if let Some((raw_md, msg_features)) = find_raw_message_in_file(file, md.full_name()) {
@@ -337,16 +590,6 @@ fn validate_buffa_message_for_omnibuf(
                     "editions non-option extensions are not supported by OmniBuf: {}.{}",
                     md.full_name(),
                     ext.name.as_deref().unwrap_or("extension")
-                )));
-            }
-        }
-        for e in &raw_md.enum_type {
-            let ef = features::resolve_child(&msg_features, features::enum_features(e));
-            if ef.enum_type == EnumType::Closed {
-                return Err(make_err(format!(
-                    "editions CLOSED enums are not supported by OmniBuf: {}.{}",
-                    md.full_name(),
-                    e.name.as_deref().unwrap_or("")
                 )));
             }
         }
@@ -378,14 +621,14 @@ fn validate_buffa_message_for_omnibuf(
                     fname
                 )));
             }
-            if let Some(def) = rf.default_value.as_deref()
-                && !is_buffa_zero_default(pool, rf, def)
-            {
-                return Err(make_err(format!(
-                    "editions custom non-zero default values are not supported by OmniBuf: {}.{} = {def:?}",
-                    md.full_name(),
-                    fname
-                )));
+            if let Some(def) = rf.default_value.as_deref() {
+                let ctx = format!("{}.{}", md.full_name(), fname);
+                if resolved.field_presence != FieldPresence::Explicit {
+                    return Err(make_err(format!(
+                        "editions default values are only supported on explicit-presence fields: {ctx} = {def:?}"
+                    )));
+                }
+                let _ = parse_buffa_raw_default(pool, rf, def, &ctx, is_encode)?;
             }
             if rf.label == Some(ProtoLabel::LABEL_REPEATED)
                 && rf.r#type == Some(ProtoType::TYPE_MESSAGE)

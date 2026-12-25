@@ -794,11 +794,12 @@ fn opaque_view_exposes_map_getter_and_presence_helpers() {
     );
 }
 
-/// `protoc-gen-omnibuf-rs` must reject `syntax = "editions"` and proto2 non-zero
-/// defaults, and preserve explicit presence (`Option<T>`) for proto2 optional scalar fields.
+/// `protoc-gen-omnibuf-rs` must reject raw `syntax = "editions"` (which must go through
+/// `generate_request_bytes`), accept proto2 non-zero scalar/enum defaults and closed-enum
+/// first-enumerator defaults in getters, and reject malformed defaults cleanly.
 #[test]
 fn proto2_explicit_presence_defaults_and_editions_rejection() {
-    // 1. `syntax = "editions"` must return a clean error.
+    // 1. `syntax = "editions"` passed directly to `generate()` must return a clean error.
     let editions_req = CodeGeneratorRequest {
         file_to_generate: vec!["ed.proto".to_owned()],
         parameter: None,
@@ -823,27 +824,72 @@ fn proto2_explicit_presence_defaults_and_editions_rejection() {
     let ed_resp = generate(&editions_req);
     assert!(
         ed_resp.error.is_some(),
-        "expected `syntax = \"editions\"` to be rejected"
+        "expected raw `syntax = \"editions\"` to be rejected by generate()"
     );
 
-    // 2. Proto2 field with non-zero default must return a clean error.
+    // 2. Proto2 fields with non-zero defaults and non-zero first-enumerator enum defaults are accepted
+    // and resolved by owned, borrowed, and Opaque getters.
     let nonzero_def_req = CodeGeneratorRequest {
         file_to_generate: vec!["p2_def.proto".to_owned()],
         parameter: None,
         compiler_version: None,
         proto_file: vec![FileDescriptorProto {
             name: Some("p2_def.proto".to_owned()),
+            package: Some("p2d.v1".to_owned()),
             syntax: Some("proto2".to_owned()),
+            enum_type: vec![EnumDescriptorProto {
+                name: Some("Rank".to_owned()),
+                value: vec![
+                    EnumValueDescriptorProto {
+                        name: Some("RANK_FIRST".to_owned()),
+                        number: Some(10),
+                        options: None,
+                    },
+                    EnumValueDescriptorProto {
+                        name: Some("RANK_SECOND".to_owned()),
+                        number: Some(20),
+                        options: None,
+                    },
+                ],
+                ..Default::default()
+            }],
             message_type: vec![DescriptorProto {
                 name: Some("DefMsg".to_owned()),
-                field: vec![FieldDescriptorProto {
-                    name: Some("retries".to_owned()),
-                    number: Some(1),
-                    label: Some(Label::Optional as i32),
-                    r#type: Some(Type::Uint32 as i32),
-                    default_value: Some("3".to_owned()),
-                    ..Default::default()
-                }],
+                field: vec![
+                    FieldDescriptorProto {
+                        name: Some("retries".to_owned()),
+                        number: Some(1),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::Uint32 as i32),
+                        default_value: Some("3".to_owned()),
+                        ..Default::default()
+                    },
+                    FieldDescriptorProto {
+                        name: Some("neg_zero".to_owned()),
+                        number: Some(2),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::Float as i32),
+                        default_value: Some("-0".to_owned()),
+                        ..Default::default()
+                    },
+                    FieldDescriptorProto {
+                        name: Some("rank_first".to_owned()),
+                        number: Some(3),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::Enum as i32),
+                        type_name: Some(".p2d.v1.Rank".to_owned()),
+                        ..Default::default()
+                    },
+                    FieldDescriptorProto {
+                        name: Some("rank_explicit".to_owned()),
+                        number: Some(4),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::Enum as i32),
+                        type_name: Some(".p2d.v1.Rank".to_owned()),
+                        default_value: Some("RANK_SECOND".to_owned()),
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             }],
             ..Default::default()
@@ -851,9 +897,64 @@ fn proto2_explicit_presence_defaults_and_editions_rejection() {
     };
     let def_resp = generate(&nonzero_def_req);
     assert!(
-        def_resp.error.is_some(),
-        "expected proto2 non-zero default_value to be rejected"
+        def_resp.error.is_none(),
+        "expected proto2 non-zero defaults to be accepted, got: {:?}",
+        def_resp.error
     );
+    let def_src = def_resp.file[0].content.as_deref().unwrap();
+    assert!(def_src.contains("self.retries.unwrap_or(3u32)"));
+    assert!(def_src.contains("0x80000000u32"));
+    assert!(def_src.contains("self.rank_first.unwrap_or(10i32)"));
+    assert!(def_src.contains("self.rank_explicit.unwrap_or(20i32)"));
+    assert!(def_src.contains("map_or(3u32, |v| v as u32)"));
+    assert!(def_src.contains("map_or(10i32, |v| v as i32)"));
+
+    // 2b. Malformed default values still return a clean error.
+    for (label, ftype, bad_def) in [
+        ("bad_int", Type::Int32, "not_an_int"),
+        ("bad_bytes_escape", Type::Bytes, r"\xZZ"),
+        ("bad_bytes_octal", Type::Bytes, r"\400"),
+        ("bad_bytes_trailing_slash", Type::Bytes, r"\"),
+        ("bad_enum_name", Type::Enum, "NO_SUCH_VARIANT"),
+    ] {
+        let bad_req = CodeGeneratorRequest {
+            file_to_generate: vec!["bad_def.proto".to_owned()],
+            parameter: None,
+            compiler_version: None,
+            proto_file: vec![FileDescriptorProto {
+                name: Some("bad_def.proto".to_owned()),
+                package: Some("bd".to_owned()),
+                syntax: Some("proto2".to_owned()),
+                enum_type: vec![EnumDescriptorProto {
+                    name: Some("E".to_owned()),
+                    value: vec![EnumValueDescriptorProto {
+                        name: Some("E_A".to_owned()),
+                        number: Some(1),
+                        options: None,
+                    }],
+                    ..Default::default()
+                }],
+                message_type: vec![DescriptorProto {
+                    name: Some("Bad".to_owned()),
+                    field: vec![FieldDescriptorProto {
+                        name: Some("f".to_owned()),
+                        number: Some(1),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(ftype as i32),
+                        type_name: (ftype == Type::Enum).then(|| ".bd.E".to_owned()),
+                        default_value: Some(bad_def.to_owned()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        assert!(
+            generate(&bad_req).error.is_some(),
+            "expected malformed default case {label} to return an error"
+        );
+    }
 
     // 3. Proto2 optional scalar without non-zero default preserves explicit presence (`Option<T>`).
     let p2_opt_req = CodeGeneratorRequest {

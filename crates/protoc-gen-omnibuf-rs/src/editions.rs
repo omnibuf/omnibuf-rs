@@ -3,11 +3,11 @@
 //! `prost-types` discards unknown fields, validates OmniBuf Editions rules, and normalizes
 //! supported Editions descriptors into proto3 + `proto3_optional` for code generation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use prost::Message;
 use prost_types::compiler::{CodeGeneratorRequest, CodeGeneratorResponse};
-use prost_types::{DescriptorProto, EnumDescriptorProto, FieldDescriptorProto};
+use prost_types::{DescriptorProto, EnumDescriptorProto};
 
 const EDITION_2023: i32 = 1000;
 const EDITION_2024: i32 = 1001;
@@ -20,6 +20,7 @@ const FIELD_PRESENCE_EXPLICIT: i32 = 1;
 const FIELD_PRESENCE_IMPLICIT: i32 = 2;
 
 const ENUM_TYPE_OPEN: i32 = 1;
+const ENUM_TYPE_CLOSED: i32 = 2;
 
 const REPEATED_PACKED: i32 = 1;
 const REPEATED_EXPANDED: i32 = 2;
@@ -35,24 +36,9 @@ const JSON_LEGACY_BEST_EFFORT: i32 = 2;
 const LABEL_REQUIRED: i32 = 2;
 const LABEL_REPEATED: i32 = 3;
 
-const TYPE_FLOAT: i32 = 2;
-const TYPE_DOUBLE: i32 = 1;
-const TYPE_INT64: i32 = 3;
-const TYPE_UINT64: i32 = 4;
-const TYPE_INT32: i32 = 5;
-const TYPE_FIXED64: i32 = 6;
-const TYPE_FIXED32: i32 = 7;
-const TYPE_BOOL: i32 = 8;
 const TYPE_STRING: i32 = 9;
 const TYPE_GROUP: i32 = 10;
 const TYPE_MESSAGE: i32 = 11;
-const TYPE_BYTES: i32 = 12;
-const TYPE_UINT32: i32 = 13;
-const TYPE_ENUM: i32 = 14;
-const TYPE_SFIXED32: i32 = 15;
-const TYPE_SFIXED64: i32 = 16;
-const TYPE_SINT32: i32 = 17;
-const TYPE_SINT64: i32 = 18;
 
 #[derive(Clone, PartialEq, Message)]
 struct RequestMetadata {
@@ -192,48 +178,6 @@ struct OneofMetadata {
     options: Option<OneofOptionsMeta>,
 }
 
-#[derive(Default)]
-struct EnumIndex {
-    closed_enums: HashSet<String>,
-    enum_zero_names: HashMap<String, HashSet<String>>,
-}
-
-impl EnumIndex {
-    fn record_enum(&mut self, fq_name: &str, desc: &EnumDescriptorProto, is_closed: bool) {
-        let stripped = fq_name.strip_prefix('.').unwrap_or(fq_name);
-        if is_closed {
-            self.closed_enums.insert(fq_name.to_owned());
-            self.closed_enums.insert(stripped.to_owned());
-        }
-        let zeros: HashSet<String> = desc
-            .value
-            .iter()
-            .filter(|v| v.number == Some(0))
-            .filter_map(|v| v.name.clone())
-            .collect();
-        self.enum_zero_names
-            .insert(fq_name.to_owned(), zeros.clone());
-        self.enum_zero_names.insert(stripped.to_owned(), zeros);
-    }
-
-    fn is_closed(&self, type_name: &str) -> bool {
-        self.closed_enums.contains(type_name)
-            || self
-                .closed_enums
-                .contains(type_name.strip_prefix('.').unwrap_or(type_name))
-    }
-
-    fn is_zero_enum_value(&self, type_name: &str, def: &str) -> bool {
-        self.enum_zero_names
-            .get(type_name)
-            .or_else(|| {
-                self.enum_zero_names
-                    .get(type_name.strip_prefix('.').unwrap_or(type_name))
-            })
-            .is_some_and(|zeros| zeros.contains(def))
-    }
-}
-
 fn is_map_entry(desc: &DescriptorProto) -> bool {
     desc.options
         .as_ref()
@@ -241,90 +185,40 @@ fn is_map_entry(desc: &DescriptorProto) -> bool {
         .unwrap_or(false)
 }
 
-fn is_zero_default_value(field: &FieldDescriptorProto, def: &str, enums: &EnumIndex) -> bool {
-    match field.r#type {
-        Some(TYPE_BOOL) => def == "false",
-        Some(TYPE_STRING | TYPE_BYTES) => def.is_empty(),
-        Some(
-            TYPE_INT32 | TYPE_INT64 | TYPE_SINT32 | TYPE_SINT64 | TYPE_SFIXED32 | TYPE_SFIXED64
-            | TYPE_UINT32 | TYPE_UINT64 | TYPE_FIXED32 | TYPE_FIXED64,
-        ) => def == "0",
-        Some(TYPE_FLOAT | TYPE_DOUBLE) => def.parse::<f64>().is_ok_and(|v| v.to_bits() == 0),
-        Some(TYPE_ENUM) => field
-            .type_name
-            .as_deref()
-            .is_some_and(|tn| enums.is_zero_enum_value(tn, def)),
-        _ => false,
-    }
-}
-
-fn collect_non_editions_enums(
-    fq_parent: &str,
-    messages: &[DescriptorProto],
-    is_closed: bool,
-    enums: &mut EnumIndex,
-) {
-    for msg in messages {
-        let mname = msg.name.as_deref().unwrap_or("");
-        let fq = format!("{fq_parent}.{mname}");
-        for e in &msg.enum_type {
-            let ename = e.name.as_deref().unwrap_or("");
-            enums.record_enum(&format!("{fq}.{ename}"), e, is_closed);
-        }
-        collect_non_editions_enums(&fq, &msg.nested_type, is_closed, enums);
-    }
-}
-
-fn collect_and_check_editions_enums(
+fn check_editions_enums(
     file_name: &str,
     fq_parent: &str,
     enum_descs: &[EnumDescriptorProto],
     enum_metas: &[EnumMetadata],
     parent: &Features,
-    enums: &mut EnumIndex,
 ) -> Result<(), String> {
     for (desc, meta) in enum_descs.iter().zip(enum_metas) {
         let ename = desc.name.as_deref().unwrap_or("");
         let fq = format!("{fq_parent}.{ename}");
         let resolved = parent.inherit(meta.options.as_ref().and_then(|o| o.features.as_ref()));
-        if resolved.enum_type != Some(ENUM_TYPE_OPEN) {
+        if !matches!(resolved.enum_type, Some(ENUM_TYPE_OPEN | ENUM_TYPE_CLOSED)) {
             return Err(format!(
-                "omnibuf: editions CLOSED enums are not supported ({file_name}: {fq})"
+                "omnibuf: unsupported enum_type {:?} ({file_name}: {fq})",
+                resolved.enum_type
             ));
         }
-        enums.record_enum(&fq, desc, false);
     }
     Ok(())
 }
 
-fn collect_editions_message_enums(
+fn check_editions_message_enums(
     file_name: &str,
     fq_parent: &str,
     messages: &[DescriptorProto],
     metas: &[MessageMetadata],
     parent: &Features,
-    enums: &mut EnumIndex,
 ) -> Result<(), String> {
     for (msg, meta) in messages.iter().zip(metas) {
         let mname = msg.name.as_deref().unwrap_or("");
         let fq = format!("{fq_parent}.{mname}");
         let features = parent.inherit(meta.options.as_ref().and_then(|o| o.features.as_ref()));
-        collect_and_check_editions_enums(
-            file_name,
-            &fq,
-            &msg.enum_type,
-            &meta.enums,
-            &features,
-            enums,
-        )?;
-        collect_editions_message_enums(
-            file_name,
-            &fq,
-            &msg.nested_type,
-            &meta.nested,
-            &features,
-            enums,
-        )?;
+        check_editions_enums(file_name, &fq, &msg.enum_type, &meta.enums, &features)?;
+        check_editions_message_enums(file_name, &fq, &msg.nested_type, &meta.nested, &features)?;
     }
     Ok(())
 }
@@ -335,7 +229,6 @@ fn resolve_message(
     message: &mut DescriptorProto,
     meta: &MessageMetadata,
     parent: &Features,
-    enums: &EnumIndex,
 ) -> Result<(), String> {
     for ext in &message.extension {
         let extendee = ext.extendee.as_deref().unwrap_or("");
@@ -415,20 +308,10 @@ fn resolve_message(
             ));
         }
 
-        if field.r#type == Some(TYPE_ENUM) {
-            let tname = field.type_name.as_deref().unwrap_or("");
-            if enums.is_closed(tname) {
-                return Err(format!(
-                    "omnibuf: editions CLOSED enums are not supported ({file_name}: {msg_fq}.{fname} references {tname})"
-                ));
-            }
-        }
-
-        if let Some(def) = field.default_value.as_deref()
-            && !is_zero_default_value(field, def, enums)
-        {
+        if !matches!(resolved.enum_type, Some(ENUM_TYPE_OPEN | ENUM_TYPE_CLOSED)) {
             return Err(format!(
-                "omnibuf: custom non-zero default values are not supported ({file_name}: {msg_fq}.{fname} = {def:?})"
+                "omnibuf: unsupported enum_type {:?} ({file_name}: {msg_fq}.{fname})",
+                resolved.enum_type
             ));
         }
 
@@ -448,7 +331,13 @@ fn resolve_message(
         }
 
         if field.oneof_index.is_none() && field.label != Some(LABEL_REPEATED) && !entry_msg {
-            field.proto3_optional = Some(resolved.presence == Some(FIELD_PRESENCE_EXPLICIT));
+            let is_explicit = resolved.presence == Some(FIELD_PRESENCE_EXPLICIT);
+            if !is_explicit && field.default_value.is_some() {
+                return Err(format!(
+                    "omnibuf: default values are not allowed on implicit-presence fields ({file_name}: {msg_fq}.{fname})"
+                ));
+            }
+            field.proto3_optional = Some(is_explicit);
         }
     }
 
@@ -460,7 +349,7 @@ fn resolve_message(
         } else {
             &features
         };
-        resolve_message(file_name, &nested_fq, nested, nm, nested_parent, enums)?;
+        resolve_message(file_name, &nested_fq, nested, nm, nested_parent)?;
     }
 
     Ok(())
@@ -472,60 +361,35 @@ pub fn generate_request_bytes(input: &[u8]) -> Result<Vec<u8>, prost::DecodeErro
     let metadata = RequestMetadata::decode(input)?;
 
     let resolved = (|| -> Result<(), String> {
-        let mut enums = EnumIndex::default();
-
-        // Pass 1: validate edition versions and index enum openness / zero defaults across all files.
+        // Pass 1: validate edition versions and enum_type features across all Editions files.
         for (file, meta) in request.proto_file.iter().zip(&metadata.files) {
+            if file.syntax.as_deref() != Some("editions") {
+                continue;
+            }
             let file_name = file.name.as_deref().unwrap_or("generated.proto");
             let pkg_prefix = match file.package.as_deref() {
                 Some(pkg) if !pkg.is_empty() => format!(".{pkg}"),
                 _ => String::new(),
             };
-            match file.syntax.as_deref() {
-                Some("editions") => {
-                    if !matches!(
-                        meta.edition,
-                        Some(EDITION_2023 | EDITION_2024 | EDITION_2026)
-                    ) {
-                        return Err(format!(
-                            "omnibuf: unsupported protobuf edition {:?} ({file_name})",
-                            meta.edition
-                        ));
-                    }
-                    let base = Features::edition_defaults()
-                        .inherit(meta.options.as_ref().and_then(|o| o.features.as_ref()));
-                    collect_and_check_editions_enums(
-                        file_name,
-                        &pkg_prefix,
-                        &file.enum_type,
-                        &meta.enums,
-                        &base,
-                        &mut enums,
-                    )?;
-                    collect_editions_message_enums(
-                        file_name,
-                        &pkg_prefix,
-                        &file.message_type,
-                        &meta.messages,
-                        &base,
-                        &mut enums,
-                    )?;
-                }
-                Some("proto3") => {
-                    for e in &file.enum_type {
-                        let ename = e.name.as_deref().unwrap_or("");
-                        enums.record_enum(&format!("{pkg_prefix}.{ename}"), e, false);
-                    }
-                    collect_non_editions_enums(&pkg_prefix, &file.message_type, false, &mut enums);
-                }
-                _ => {
-                    for e in &file.enum_type {
-                        let ename = e.name.as_deref().unwrap_or("");
-                        enums.record_enum(&format!("{pkg_prefix}.{ename}"), e, true);
-                    }
-                    collect_non_editions_enums(&pkg_prefix, &file.message_type, true, &mut enums);
-                }
+            if !matches!(
+                meta.edition,
+                Some(EDITION_2023 | EDITION_2024 | EDITION_2026)
+            ) {
+                return Err(format!(
+                    "omnibuf: unsupported protobuf edition {:?} ({file_name})",
+                    meta.edition
+                ));
             }
+            let base = Features::edition_defaults()
+                .inherit(meta.options.as_ref().and_then(|o| o.features.as_ref()));
+            check_editions_enums(file_name, &pkg_prefix, &file.enum_type, &meta.enums, &base)?;
+            check_editions_message_enums(
+                file_name,
+                &pkg_prefix,
+                &file.message_type,
+                &meta.messages,
+                &base,
+            )?;
         }
 
         // Pass 2: validate and normalize all Editions files.
@@ -552,7 +416,7 @@ pub fn generate_request_bytes(input: &[u8]) -> Result<Vec<u8>, prost::DecodeErro
             for (message, mm) in file.message_type.iter_mut().zip(&meta.messages) {
                 let mname = message.name.as_deref().unwrap_or("");
                 let msg_fq = format!("{pkg_prefix}.{mname}");
-                resolve_message(&file_name, &msg_fq, message, mm, &base, &enums)?;
+                resolve_message(&file_name, &msg_fq, message, mm, &base)?;
             }
             file.syntax = Some("proto3".into());
         }
