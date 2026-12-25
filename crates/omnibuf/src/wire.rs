@@ -1017,10 +1017,8 @@ fn validate_array_body(
             if body.len() - p != count {
                 return Err(Error::parse("invalid bool array length"));
             }
-            for &b in &body[p..p + count] {
-                if b > 1 {
-                    return Err(Error::parse("invalid bool byte in array"));
-                }
+            if !crate::simd::all_valid_bool_bytes(&body[p..p + count]) {
+                return Err(Error::parse("invalid bool byte in array"));
             }
             return Ok(());
         }
@@ -1033,6 +1031,59 @@ fn validate_array_body(
         WIRE_FIXED64 | WIRE_SFIXED64 | WIRE_FLOAT64 => {
             if body.len() - p != count * 8 {
                 return Err(Error::parse("invalid 64-bit array length"));
+            }
+            return Ok(());
+        }
+        WIRE_STRING
+            if count >= 4 && body.len() - p >= 32 && crate::simd::is_ascii_simd(&body[p..]) =>
+        {
+            let n = body.len();
+            for _ in 0..count {
+                if p >= n {
+                    return Err(Error::parse("truncated string in array"));
+                }
+                let b0 = body[p];
+                if (b0 & 1) != 0 {
+                    let slen = usize::from(b0 >> 1);
+                    p += 1;
+                    if slen > n - p {
+                        return Err(Error::parse("truncated string payload in array"));
+                    }
+                    p += slen;
+                } else {
+                    let (slen, sn) = decode_varint(&body[p..])
+                        .ok_or_else(|| Error::parse("invalid string length varint in array"))?;
+                    let slen = usize::try_from(slen)
+                        .map_err(|_| Error::parse("string length overflow"))?;
+                    p += sn;
+                    if slen > n - p {
+                        return Err(Error::parse("truncated string payload in array"));
+                    }
+                    p += slen;
+                }
+            }
+            if p != n {
+                return Err(Error::parse("trailing array bytes"));
+            }
+            return Ok(());
+        }
+        WIRE_UINT | WIRE_SINT if count >= 8 => {
+            let mut i = 0usize;
+            let n = body.len();
+            while i < count {
+                if count - i >= 8 && n - p >= 8 && (body[p] & 1) != 0 {
+                    let k = crate::simd::validate_1b_varints_prefix(&body[p..], count - i);
+                    if k > 0 {
+                        p += k;
+                        i += k;
+                        continue;
+                    }
+                }
+                p = validate_container_entry(body, p, elem_wt, depth, max_depth)?;
+                i += 1;
+            }
+            if p != n {
+                return Err(Error::parse("trailing array bytes"));
             }
             return Ok(());
         }

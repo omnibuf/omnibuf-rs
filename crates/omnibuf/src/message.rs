@@ -2180,30 +2180,7 @@ pub mod codec {
 
     #[inline(always)]
     fn all_valid_bool_bytes(bytes: &[u8]) -> bool {
-        let n = bytes.len();
-        let ptr = bytes.as_ptr();
-        let mut i = 0usize;
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n`.
-            let w = unsafe { core::ptr::read_unaligned(ptr.add(i).cast::<u64>()) };
-            if (w & !0x0101_0101_0101_0101u64) != 0 {
-                return false;
-            }
-            i += 8;
-        }
-        if i < n && n >= 8 {
-            // SAFETY: `n >= 8`, so the trailing 8-byte window is in bounds.
-            let w = unsafe { core::ptr::read_unaligned(ptr.add(n - 8).cast::<u64>()) };
-            return (w & !0x0101_0101_0101_0101u64) == 0;
-        }
-        while i < n {
-            // SAFETY: `i < n`.
-            if unsafe { *ptr.add(i) } > 1 {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        crate::simd::all_valid_bool_bytes(bytes)
     }
 
     #[inline(always)]
@@ -2577,7 +2554,20 @@ pub mod codec {
             items.reserve(grow_capacity(items.capacity(), total) - base);
         }
         let ptr = items.as_mut_ptr();
-        for i in 0..count {
+        let mut i = 0usize;
+        let body_len = body.len();
+        while i < count {
+            if count - i >= 8 && body_len - p >= 8 && (body[p] & 1) != 0 {
+                // SAFETY: `items` reserved space for `base + count` elements and `body` is disjoint.
+                let k = unsafe {
+                    crate::simd::decode_1b_varints_u32_raw(&body[p..], ptr.add(base + i), count - i)
+                };
+                if k > 0 {
+                    p += k;
+                    i += k;
+                    continue;
+                }
+            }
             let Some((v, next_p)) = read_varint_at_opt(body, p) else {
                 return Err(cold_parse_err("truncated or invalid varint"));
             };
@@ -2586,6 +2576,7 @@ pub mod codec {
                 ptr.add(base + i).write(v as u32);
             }
             p = next_p;
+            i += 1;
         }
         if p != body.len() {
             return Err(cold_parse_err("WireArray trailing bytes"));
@@ -2681,6 +2672,7 @@ pub mod codec {
         let ptr = guard.vec.as_mut_ptr();
         let body_len = body.len();
         let body_ptr = body.as_ptr();
+        let ascii_bulk = count >= 4 && body_len - p >= 32 && crate::simd::is_ascii_simd(&body[p..]);
         for _ in 0..count {
             let (raw, next_p) = if p < body_len {
                 // SAFETY: `p < body_len`.
@@ -2706,7 +2698,12 @@ pub mod codec {
             } else {
                 return Err(cold_parse_err("invalid container byteLen"));
             };
-            let s = bytes_to_owned_utf8(raw)?;
+            let s = if ascii_bulk {
+                // SAFETY: `is_ascii_simd` verified every byte in `body[p_start..]` is ASCII (`< 0x80`).
+                unsafe { String::from_utf8_unchecked(bytes_to_owned_vec(raw)) }
+            } else {
+                bytes_to_owned_utf8(raw)?
+            };
             // SAFETY: `items` reserved space for at least `base + count` elements.
             unsafe {
                 ptr.add(guard.len).write(s);

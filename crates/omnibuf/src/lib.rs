@@ -65,6 +65,7 @@ pub mod message;
 pub mod opaque;
 #[cfg(feature = "prost")]
 pub mod prost_codec;
+mod simd;
 mod utf8;
 pub mod wire;
 
