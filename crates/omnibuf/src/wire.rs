@@ -983,9 +983,23 @@ pub(crate) fn validate_value_with_max_depth(
             let (body, end) = read_len_slice(data, pos, 3)?;
             let (key_wt, val_wt, count, mut p) =
                 parse_map_header(body).ok_or_else(|| Error::parse("invalid map header"))?;
+            let ascii_fast = (key_wt == WIRE_STRING || val_wt == WIRE_STRING)
+                && count >= 4
+                && body.len() - p >= 32
+                && crate::simd::is_ascii_simd(&body[p..]);
+            let eff_key_wt = if ascii_fast && key_wt == WIRE_STRING {
+                WIRE_BYTES
+            } else {
+                key_wt
+            };
+            let eff_val_wt = if ascii_fast && val_wt == WIRE_STRING {
+                WIRE_BYTES
+            } else {
+                val_wt
+            };
             for _ in 0..count {
-                p = validate_container_entry(body, p, key_wt, depth + 1, max_depth)?;
-                p = validate_container_entry(body, p, val_wt, depth + 1, max_depth)?;
+                p = validate_container_entry(body, p, eff_key_wt, depth + 1, max_depth)?;
+                p = validate_container_entry(body, p, eff_val_wt, depth + 1, max_depth)?;
             }
             if p != body.len() {
                 return Err(Error::parse("trailing map bytes"));
