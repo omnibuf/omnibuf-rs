@@ -203,12 +203,12 @@ fn blind_decoder_64bit_precision_f32_shortest_and_trailing_field0() {
         assert_eq!(stringify_blind_json(&nf_map, None, true), "{}");
     }
 
-    // Negative zero (-0.0) is preserved as "-0.0" in decode_blind_json.
+    // Negative zero (-0.0) is preserved as canonical "-0" in decode_blind_json.
     let mut nz_enc = Encoder::default();
     nz_enc.write_float32(1, -0.0_f32);
     nz_enc.write_float64(2, -0.0_f64);
     let nz_json = decode_blind_json(&nz_enc.into_vec()).unwrap();
-    assert_eq!(nz_json, "{\"field_1\":-0.0,\"field_2\":-0.0}");
+    assert_eq!(nz_json, "{\"field_1\":-0,\"field_2\":-0}");
 }
 
 #[test]

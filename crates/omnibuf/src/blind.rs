@@ -1039,7 +1039,7 @@ fn write_escaped_json_str(dst: &mut String, s: &str) {
 
 fn write_canonical_ryu_float(dst: &mut String, is_zero: bool, is_neg: bool, formatted: &str) {
     if is_zero {
-        dst.push_str(if is_neg { "-0.0" } else { "0" });
+        dst.push_str(if is_neg { "-0" } else { "0" });
         return;
     }
     let body = formatted.strip_prefix('-').unwrap_or(formatted);

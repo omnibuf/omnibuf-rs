@@ -81,7 +81,10 @@ pub fn splice_fields<F>(
 ) where
     F: FnMut(&mut Vec<u8>, u16),
 {
-    let user_mask = dirty_mask & !1u64;
+    let mut user_mask = dirty_mask & !1u64;
+    if max_field < 63 {
+        user_mask &= (1u64 << (max_field + 1)) - 1;
+    }
     let _keep_alive: Option<Vec<u8>> = if buffers_overlap(dst, raw) {
         let cap = dst.len().saturating_add(raw.len()).saturating_add(64);
         let mut detached = Vec::with_capacity(cap);
@@ -169,7 +172,10 @@ pub fn try_splice_fields<F>(
 where
     F: FnMut(&mut Vec<u8>, u16),
 {
-    let user_mask = dirty_mask & !1u64;
+    let mut user_mask = dirty_mask & !1u64;
+    if max_field < 63 {
+        user_mask &= (1u64 << (max_field + 1)) - 1;
+    }
     let _keep_alive: Option<Vec<u8>> = if buffers_overlap(dst, raw) {
         let cap = dst.len().saturating_add(raw.len()).saturating_add(64);
         let mut detached = Vec::with_capacity(cap);

@@ -1400,6 +1400,11 @@ fn read_sub_msg_merged<'a>(
     second: &'a [u8],
     mut pos: usize,
 ) -> Option<Cow<'a, [u8]>> {
+    // Spec §2: each concatenated WireSubMsg occurrence must be validated independently
+    // against its own ByteLen boundary so truncated segments cannot fuse across boundaries.
+    if validate_message(first, 1).is_err() || validate_message(second, 1).is_err() {
+        return None;
+    }
     let mut merged = Vec::with_capacity(first.len() + second.len());
     merged.extend_from_slice(first);
     merged.extend_from_slice(second);
@@ -1411,6 +1416,9 @@ fn read_sub_msg_merged<'a>(
         let Some((body, next_pos)) = matched else {
             return Some(Cow::Owned(merged));
         };
+        if validate_message(body, 1).is_err() {
+            return None;
+        }
         pos = next_pos;
         merged.extend_from_slice(body);
     }
