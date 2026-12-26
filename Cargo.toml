@@ -22,9 +22,9 @@ homepage = "https://omnibuf.com/rs"
 omnibuf = { path = "crates/omnibuf", version = "0.1.13" }
 omnibuf-derive = { path = "crates/omnibuf-derive", version = "0.1.13" }
 protoc-gen-omnibuf-rs = { path = "crates/protoc-gen-omnibuf-rs", version = "0.1.13" }
-buffa = "0.9"
-buffa-build = "0.9"
-buffa-descriptor = { version = "0.9", features = ["reflect", "std"] }
+buffa = "0.10"
+buffa-build = "0.10"
+buffa-descriptor = { version = "0.10", features = ["reflect", "std"] }
 itoa = "1.0"
 proc-macro2 = "1.0"
 prost = "0.14"
