@@ -301,8 +301,10 @@ export message Rec {
 
     #[test]
     fn buffa_codec_rejects_unsupported_editions_and_disallowed_features() {
-        // 1. Unsupported edition numbers: 0, 1003, 9999.
-        let make_edition_pool = |raw_edition: i32| -> Arc<DescriptorPool> {
+        // 1. Unsupported edition numbers: 0, 1003, 9999 are rejected at DescriptorPool link time,
+        // while EDITION_PROTO2 (998) and EDITION_PROTO3 (999) with syntax = "editions" link into
+        // DescriptorPool and are rejected by buffa_codec.
+        let make_edition_bytes = |raw_edition: i32| -> Vec<u8> {
             let mut file = FileDescriptorProto {
                 name: Some("bad_ed.proto".into()),
                 package: Some("baded".into()),
@@ -322,6 +324,8 @@ export message Rec {
             };
             match raw_edition {
                 0 => file.edition = Some(Edition::EDITION_UNKNOWN),
+                998 => file.edition = Some(Edition::EDITION_PROTO2),
+                999 => file.edition = Some(Edition::EDITION_PROTO3),
                 9999 => file.edition = Some(Edition::EDITION_UNSTABLE),
                 other => {
                     file.__buffa_unknown_fields.push(buffa::UnknownField {
@@ -330,16 +334,25 @@ export message Rec {
                     });
                 }
             }
-            let bytes = FileDescriptorSet {
+            FileDescriptorSet {
                 file: vec![file],
                 ..Default::default()
             }
-            .encode_to_vec();
-            Arc::new(DescriptorPool::decode(&bytes).unwrap())
+            .encode_to_vec()
         };
 
         for unsupported in [0, 1003, 9999] {
-            let pool = make_edition_pool(unsupported);
+            let bytes = make_edition_bytes(unsupported);
+            let pool_err = DescriptorPool::decode(&bytes).unwrap_err().to_string();
+            assert!(
+                pool_err.contains("edition"),
+                "edition {unsupported} pool error: {pool_err}"
+            );
+        }
+
+        for unsupported in [998, 999] {
+            let bytes = make_edition_bytes(unsupported);
+            let pool = Arc::new(DescriptorPool::decode(&bytes).unwrap());
             let idx = pool.message_index("baded.M").unwrap();
             let mut msg = DynamicMessage::new(Arc::clone(&pool), idx);
             let enc_err = encode_buffa_dynamic(&msg, EncodeOptions::default())
