@@ -880,7 +880,7 @@ edition = "2024"
 
 [dependencies]
 omnibuf = {{ path = {:?} }}
-buffa-descriptor = {{ version = "0.9", features = ["reflect", "std"] }}
+buffa-descriptor = {{ version = "0.10", features = ["reflect", "std"] }}
 "#,
         omnibuf_crate
     );
@@ -1549,7 +1549,7 @@ edition = "2024"
 
 [dependencies]
 omnibuf = {{ path = {:?} }}
-buffa-descriptor = {{ version = "0.9", features = ["reflect", "std"] }}
+buffa-descriptor = {{ version = "0.10", features = ["reflect", "std"] }}
 "#,
         omnibuf_crate
     );

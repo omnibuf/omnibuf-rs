@@ -834,12 +834,12 @@ fn buffa_derive_and_dynamic_codec_roundtrip_neg_zero_and_group_rejection() {
 
     // Dynamic buffa_codec roundtrip with -0.0 preservation, DecodeOptions, and group rejection.
     let fds = FileDescriptorSet {
-        file: vec![FileDescriptorProto {
-            name: Some("buffa_dyn.proto".to_owned()),
-            package: Some("buffapkg".to_owned()),
-            syntax: Some("proto3".to_owned()),
-            message_type: vec![
-                DescriptorProto {
+        file: vec![
+            FileDescriptorProto {
+                name: Some("buffa_dyn.proto".to_owned()),
+                package: Some("buffapkg".to_owned()),
+                syntax: Some("proto3".to_owned()),
+                message_type: vec![DescriptorProto {
                     name: Some("Telemetry".to_owned()),
                     field: vec![
                         FieldDescriptorProto {
@@ -877,22 +877,39 @@ fn buffa_derive_and_dynamic_codec_roundtrip_neg_zero_and_group_rejection() {
                         },
                     ],
                     ..Default::default()
-                },
-                DescriptorProto {
+                }],
+                ..Default::default()
+            },
+            FileDescriptorProto {
+                name: Some("buffa_legacy_group.proto".to_owned()),
+                package: Some("buffapkg".to_owned()),
+                syntax: Some("proto2".to_owned()),
+                message_type: vec![DescriptorProto {
                     name: Some("LegacyGroupHolder".to_owned()),
                     field: vec![FieldDescriptorProto {
                         name: Some("legacygroup".to_owned()),
                         number: Some(1),
                         label: Some(Label::LABEL_OPTIONAL),
                         r#type: Some(Type::TYPE_GROUP),
-                        type_name: Some(".buffapkg.Telemetry".to_owned()),
+                        type_name: Some(".buffapkg.LegacyGroupHolder.LegacyGroup".to_owned()),
+                        ..Default::default()
+                    }],
+                    nested_type: vec![DescriptorProto {
+                        name: Some("LegacyGroup".to_owned()),
+                        field: vec![FieldDescriptorProto {
+                            name: Some("node".to_owned()),
+                            number: Some(1),
+                            label: Some(Label::LABEL_OPTIONAL),
+                            r#type: Some(Type::TYPE_STRING),
+                            ..Default::default()
+                        }],
                         ..Default::default()
                     }],
                     ..Default::default()
-                },
-            ],
-            ..Default::default()
-        }],
+                }],
+                ..Default::default()
+            },
+        ],
         ..Default::default()
     };
     let mut fds = fds;
