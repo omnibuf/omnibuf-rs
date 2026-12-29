@@ -179,17 +179,36 @@ impl<U> Clone for OmniBufDecoder<U> {
 
 impl<U> Copy for OmniBufDecoder<U> {}
 
+impl<U: OmniBufMessage> OmniBufDecoder<U> {
+    fn decode_from_buf<B: Buf>(&self, src: &mut B) -> Result<Option<U>, Status> {
+        let len = src.remaining();
+        if len > self.decode_options.max_message_bytes {
+            src.advance(len);
+            return Err(Status::resource_exhausted(format!(
+                "omnibuf message size {len} exceeds max_message_bytes {}",
+                self.decode_options.max_message_bytes
+            )));
+        }
+        let msg = if src.chunk().len() >= len {
+            let res = omnibuf::from_slice_with_options(&src.chunk()[..len], self.decode_options);
+            src.advance(len);
+            res
+        } else {
+            let mut buf = vec![0u8; len];
+            src.copy_to_slice(&mut buf);
+            omnibuf::from_slice_with_options(&buf, self.decode_options)
+        }
+        .map_err(|e| Status::internal(format!("omnibuf decode error: {e}")))?;
+        Ok(Some(msg))
+    }
+}
+
 impl<U: OmniBufMessage> Decoder for OmniBufDecoder<U> {
     type Item = U;
     type Error = Status;
 
     fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
-        let len = src.remaining();
-        let mut buf = vec![0u8; len];
-        src.copy_to_slice(&mut buf);
-        let msg = omnibuf::from_slice_with_options(&buf, self.decode_options)
-            .map_err(|e| Status::internal(format!("omnibuf decode error: {e}")))?;
-        Ok(Some(msg))
+        self.decode_from_buf(src)
     }
 }
 
@@ -376,5 +395,74 @@ mod tests {
     #[tokio::test]
     async fn tonic_loopback_unary_self_describing() {
         run_tonic_loopback_round_trip(true).await;
+    }
+
+    struct OversizedFakeBuf {
+        remaining: usize,
+    }
+
+    impl Buf for OversizedFakeBuf {
+        fn remaining(&self) -> usize {
+            self.remaining
+        }
+
+        fn chunk(&self) -> &[u8] {
+            panic!("chunk() must not be called for oversized buffer");
+        }
+
+        fn advance(&mut self, cnt: usize) {
+            self.remaining = self.remaining.saturating_sub(cnt);
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_oversized_before_allocating() {
+        let mut opts = DecodeOptions::default_limits();
+        opts.max_message_bytes = 64;
+        let mut codec = OmniBufCodec::<PingRequest, PingRequest>::new().with_decode_options(opts);
+        let decoder = codec.decoder();
+
+        let mut oversized = OversizedFakeBuf {
+            remaining: 1024 * 1024 * 1024,
+        };
+        let err = decoder
+            .decode_from_buf(&mut oversized)
+            .expect_err("expected resource_exhausted");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(oversized.remaining(), 0);
+    }
+
+    #[test]
+    fn decoder_contiguous_and_fragmented_buffers() {
+        let msg = PingRequest {
+            asn: 64512,
+            router_id: "core-fra-01".into(),
+            tags: HashMap::from([("pop".into(), "fra".into())]),
+        };
+        let wire = msg
+            .encode_omnibuf_with_options(EncodeOptions::deterministic())
+            .expect("encode");
+
+        let mut codec = OmniBufCodec::<PingRequest, PingRequest>::new();
+        let decoder = codec.decoder();
+
+        let mut contiguous = bytes::Bytes::from(wire.clone());
+        let decoded_contig = decoder
+            .decode_from_buf(&mut contiguous)
+            .expect("contiguous decode")
+            .expect("some");
+        assert_eq!(decoded_contig, msg);
+        assert_eq!(contiguous.remaining(), 0);
+
+        let mid = wire.len() / 2;
+        let mut chained = bytes::Bytes::copy_from_slice(&wire[..mid])
+            .chain(bytes::Bytes::copy_from_slice(&wire[mid..]));
+        assert!(chained.chunk().len() < chained.remaining());
+        let decoded_chained = decoder
+            .decode_from_buf(&mut chained)
+            .expect("chained decode")
+            .expect("some");
+        assert_eq!(decoded_chained, msg);
+        assert_eq!(chained.remaining(), 0);
     }
 }
