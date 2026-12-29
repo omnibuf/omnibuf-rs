@@ -321,18 +321,40 @@ fn expand_struct(
     let use_fast_decode = !has_oneof && num_fields > 0 && num_fields <= 24;
     if use_fast_decode {
         for cf in &compiled {
-            if let Some(stmt) = gen_fast_decode_stmt(krate, cf) {
+            let (else_clear, standalone_clear) = gen_clear_clauses_if_not_merge(krate, cf);
+            if let Some(stmt) = gen_fast_decode_stmt(krate, cf, &else_clear) {
                 fast_decode_stmts.push(stmt);
+            } else {
+                fast_decode_stmts.push(standalone_clear);
             }
         }
     }
 
+    let raw_encode_methods = gen_raw_encode_methods_derive(krate, &compiled);
+    let raw_encode_fast_check = if !raw_encode_methods.is_empty() {
+        quote! {
+            let max_sz = <Self as #krate::Message>::__omnibuf_max_wire_size(self);
+            if max_sz <= 16_383 {
+                let len = dst.len();
+                if dst.capacity() - len < max_sz + 8 {
+                    dst.reserve(max_sz + 8);
+                }
+                #[allow(clippy::undocumented_unsafe_blocks)]
+                unsafe {
+                    let start = dst.as_mut_ptr().add(len);
+                    let end = <Self as #krate::Message>::__omnibuf_encode_raw(self, start, deterministic);
+                    dst.set_len(len + end.offset_from(start) as usize);
+                }
+                return ::core::result::Result::Ok(());
+            }
+        }
+    } else {
+        quote!()
+    };
+
     let decode_body = if use_fast_decode {
         quote! {
             let mut dec = #krate::Decoder::with_depth(data, depth)?;
-            if !merge {
-                self.clear_omnibuf();
-            }
             #(#fast_decode_stmts)*
             if dec.is_empty() {
                 return ::core::result::Result::Ok(());
@@ -389,6 +411,8 @@ fn expand_struct(
         impl #impl_generics #krate::Message for #ident #ty_generics #where_clause {
             #has_nested_containers_item
 
+            #raw_encode_methods
+
             #[inline]
             fn min_wire_size_bounded(&self, depth_rem: usize) -> usize {
                 let _ = depth_rem;
@@ -404,6 +428,7 @@ fn expand_struct(
                 deterministic: bool,
             ) -> #krate::Result<()> {
                 let _ = deterministic;
+                #raw_encode_fast_check
                 #(#encode_stmts)*
                 ::core::result::Result::Ok(())
             }
@@ -2523,7 +2548,353 @@ fn gen_decode_scalar_value_expr(
     }
 }
 
-fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenStream2> {
+fn can_raw_encode_derive(compiled: &[CompiledField]) -> bool {
+    if compiled.is_empty() {
+        return false;
+    }
+    compiled.iter().all(|cf| match &cf.shape {
+        FieldShape::Scalar { .. } | FieldShape::OptScalar { .. } => true,
+        FieldShape::SubMsg { boxed, .. } | FieldShape::OptSubMsg { boxed, .. } => !boxed,
+        FieldShape::ScalarVec { scalar, elem_wt } => matches!(
+            (*scalar, *elem_wt),
+            (ScalarType::String, WIRE_STRING)
+                | (ScalarType::Bytes, WIRE_BYTES)
+                | (ScalarType::Bool, WIRE_BOOL_FALSE)
+                | (ScalarType::F32, WIRE_FLOAT32)
+                | (ScalarType::F64, WIRE_FLOAT64)
+                | (ScalarType::U32, WIRE_FIXED32)
+                | (ScalarType::I32, WIRE_SFIXED32)
+                | (ScalarType::U64, WIRE_FIXED64)
+                | (ScalarType::I64, WIRE_SFIXED64)
+                | (_, WIRE_UINT)
+                | (_, WIRE_SINT)
+        ),
+        FieldShape::SubMsgVec { .. } => true,
+        _ => false,
+    })
+}
+
+fn gen_raw_ptr_scalar_stmt(
+    krate: &syn::Path,
+    f_id: u32,
+    scalar: ScalarType,
+    wire_wt: u8,
+    val_expr: TokenStream2,
+) -> TokenStream2 {
+    match (scalar, wire_wt) {
+        (ScalarType::Bool, _) => {
+            quote! { ptr = #krate::codec::raw_write_bool(ptr, #f_id, *#val_expr); }
+        }
+        (ScalarType::String, _) => {
+            quote! { ptr = #krate::codec::raw_write_string(ptr, #f_id, (#val_expr).as_str()); }
+        }
+        (ScalarType::Bytes, _) => {
+            quote! { ptr = #krate::codec::raw_write_bytes(ptr, #f_id, (#val_expr).as_slice()); }
+        }
+        (ScalarType::F32, _) => {
+            quote! { ptr = #krate::codec::raw_write_float32(ptr, #f_id, *#val_expr); }
+        }
+        (ScalarType::F64, _) => {
+            quote! { ptr = #krate::codec::raw_write_float64(ptr, #f_id, *#val_expr); }
+        }
+        (_, WIRE_UINT) => {
+            quote! { ptr = #krate::codec::raw_write_uint(ptr, #f_id, (*#val_expr) as u64); }
+        }
+        (_, WIRE_SINT) => {
+            quote! { ptr = #krate::codec::raw_write_sint(ptr, #f_id, (*#val_expr) as i64); }
+        }
+        (_, WIRE_FIXED32) => {
+            quote! { ptr = #krate::codec::raw_write_fixed32(ptr, #f_id, (*#val_expr) as u32); }
+        }
+        (_, WIRE_FIXED64) => {
+            quote! { ptr = #krate::codec::raw_write_fixed64(ptr, #f_id, (*#val_expr) as u64); }
+        }
+        (_, WIRE_SFIXED32) => {
+            quote! { ptr = #krate::codec::raw_write_sfixed32(ptr, #f_id, (*#val_expr) as i32); }
+        }
+        (_, WIRE_SFIXED64) => {
+            quote! { ptr = #krate::codec::raw_write_sfixed64(ptr, #f_id, (*#val_expr) as i64); }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn gen_raw_encode_methods_derive(krate: &syn::Path, compiled: &[CompiledField]) -> TokenStream2 {
+    if !can_raw_encode_derive(compiled) {
+        return quote!();
+    }
+    let mut fixed_const = 0usize;
+    let mut max_stmts = Vec::new();
+    let mut write_stmts = Vec::new();
+
+    for cf in compiled {
+        let f_ident = &cf.ident;
+        let f_id = cf.id;
+        match &cf.shape {
+            FieldShape::Scalar { scalar, wire_wt } => {
+                let tw = tag_varint_width(f_id, *wire_wt);
+                match (scalar, *wire_wt) {
+                    (ScalarType::Bool, _) => fixed_const += tw,
+                    (_, WIRE_FIXED32 | WIRE_SFIXED32 | WIRE_FLOAT32) => fixed_const += tw + 4,
+                    (_, WIRE_FIXED64 | WIRE_SFIXED64 | WIRE_FLOAT64) => fixed_const += tw + 8,
+                    (ScalarType::String | ScalarType::Bytes, _) => {
+                        fixed_const += tw + 2;
+                        max_stmts.push(quote! {
+                            __sz = __sz.saturating_add(self.#f_ident.len());
+                        });
+                    }
+                    _ => fixed_const += tw + 9,
+                }
+                let stmt =
+                    gen_raw_ptr_scalar_stmt(krate, f_id, *scalar, *wire_wt, quote!(&self.#f_ident));
+                if cf.omit_empty {
+                    write_stmts.push(quote! {
+                        if !#krate::codec::IsEmpty::is_omnibuf_empty(&self.#f_ident) {
+                            #stmt
+                        }
+                    });
+                } else {
+                    write_stmts.push(stmt);
+                }
+            }
+            FieldShape::OptScalar { scalar, wire_wt } => {
+                let tw = tag_varint_width(f_id, *wire_wt);
+                match (scalar, *wire_wt) {
+                    (ScalarType::Bool, _) => fixed_const += tw,
+                    (_, WIRE_FIXED32 | WIRE_SFIXED32 | WIRE_FLOAT32) => fixed_const += tw + 4,
+                    (_, WIRE_FIXED64 | WIRE_SFIXED64 | WIRE_FLOAT64) => fixed_const += tw + 8,
+                    (ScalarType::String | ScalarType::Bytes, _) => {
+                        let base = tw + 2;
+                        max_stmts.push(quote! {
+                            if let ::core::option::Option::Some(ref __v) = self.#f_ident {
+                                __sz = __sz.saturating_add(#base).saturating_add(__v.len());
+                            }
+                        });
+                    }
+                    _ => fixed_const += tw + 9,
+                }
+                let stmt = gen_raw_ptr_scalar_stmt(krate, f_id, *scalar, *wire_wt, quote!(val));
+                write_stmts.push(quote! {
+                    if let ::core::option::Option::Some(ref val) = self.#f_ident {
+                        #stmt
+                    }
+                });
+            }
+            FieldShape::SubMsg { ty, .. } => {
+                let tw = tag_varint_width(f_id, WIRE_SUB_MSG);
+                let base = tw + 2;
+                max_stmts.push(quote! {
+                    __sz = __sz.saturating_add(#base).saturating_add(<#ty as #krate::Message>::__omnibuf_max_wire_size(&self.#f_ident));
+                });
+                let stmt = quote! {
+                    ptr = #krate::codec::raw_write_sub_msg(ptr, #f_id, &self.#f_ident, deterministic);
+                };
+                if cf.omit_empty {
+                    write_stmts.push(quote! {
+                        if !#krate::codec::IsEmpty::is_omnibuf_empty(&self.#f_ident) {
+                            #stmt
+                        }
+                    });
+                } else {
+                    write_stmts.push(stmt);
+                }
+            }
+            FieldShape::OptSubMsg { ty, .. } => {
+                let tw = tag_varint_width(f_id, WIRE_SUB_MSG);
+                let base = tw + 2;
+                max_stmts.push(quote! {
+                    if let ::core::option::Option::Some(ref __s) = self.#f_ident {
+                        __sz = __sz.saturating_add(#base).saturating_add(<#ty as #krate::Message>::__omnibuf_max_wire_size(__s));
+                    }
+                });
+                write_stmts.push(quote! {
+                    if let ::core::option::Option::Some(ref sub) = self.#f_ident {
+                        ptr = #krate::codec::raw_write_sub_msg(ptr, #f_id, sub, deterministic);
+                    }
+                });
+            }
+            FieldShape::ScalarVec { scalar, elem_wt } => {
+                let tw = tag_varint_width(f_id, WIRE_ARRAY);
+                fixed_const += tw + 5;
+                let stmt = match (*scalar, *elem_wt) {
+                    (ScalarType::String, WIRE_STRING) => {
+                        max_stmts.push(quote! {
+                            for __el in &self.#f_ident {
+                                __sz = __sz.saturating_add(2usize).saturating_add(__el.len());
+                            }
+                        });
+                        quote! {
+                            ptr = #krate::codec::raw_write_string_vec(ptr, #f_id, &self.#f_ident);
+                        }
+                    }
+                    (ScalarType::Bytes, WIRE_BYTES) => {
+                        max_stmts.push(quote! {
+                            for __el in &self.#f_ident {
+                                __sz = __sz.saturating_add(2usize).saturating_add(__el.len());
+                            }
+                        });
+                        quote! {
+                            ptr = #krate::codec::raw_write_bytes_vec(ptr, #f_id, &self.#f_ident);
+                        }
+                    }
+                    (ScalarType::Bool, WIRE_BOOL_FALSE) => {
+                        max_stmts.push(quote! {
+                            __sz = __sz.saturating_add(self.#f_ident.len());
+                        });
+                        quote! {
+                            ptr = #krate::codec::raw_write_le_fixed_vec(ptr, #f_id, #elem_wt, &self.#f_ident);
+                        }
+                    }
+                    (ScalarType::F32, WIRE_FLOAT32)
+                    | (ScalarType::U32, WIRE_FIXED32)
+                    | (ScalarType::I32, WIRE_SFIXED32) => {
+                        max_stmts.push(quote! {
+                            __sz = __sz.saturating_add(self.#f_ident.len().saturating_mul(4));
+                        });
+                        quote! {
+                            ptr = #krate::codec::raw_write_le_fixed_vec(ptr, #f_id, #elem_wt, &self.#f_ident);
+                        }
+                    }
+                    (ScalarType::F64, WIRE_FLOAT64)
+                    | (ScalarType::U64, WIRE_FIXED64)
+                    | (ScalarType::I64, WIRE_SFIXED64) => {
+                        max_stmts.push(quote! {
+                            __sz = __sz.saturating_add(self.#f_ident.len().saturating_mul(8));
+                        });
+                        quote! {
+                            ptr = #krate::codec::raw_write_le_fixed_vec(ptr, #f_id, #elem_wt, &self.#f_ident);
+                        }
+                    }
+                    (_, WIRE_UINT) => {
+                        max_stmts.push(quote! {
+                            __sz = __sz.saturating_add(self.#f_ident.len().saturating_mul(9));
+                        });
+                        quote! {
+                            ptr = #krate::codec::raw_write_varint_vec(ptr, #f_id, #elem_wt, &self.#f_ident, |__item| (*__item) as u64);
+                        }
+                    }
+                    (_, WIRE_SINT) => {
+                        max_stmts.push(quote! {
+                            __sz = __sz.saturating_add(self.#f_ident.len().saturating_mul(9));
+                        });
+                        quote! {
+                            ptr = #krate::codec::raw_write_varint_vec(ptr, #f_id, #elem_wt, &self.#f_ident, |__item| #krate::wire::encode_zigzag((*__item) as i64));
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if cf.omit_empty {
+                    write_stmts.push(quote! {
+                        if !#krate::codec::IsEmpty::is_omnibuf_empty(&self.#f_ident) {
+                            #stmt
+                        }
+                    });
+                } else {
+                    write_stmts.push(stmt);
+                }
+            }
+            FieldShape::SubMsgVec { ty, boxed } => {
+                let tw = tag_varint_width(f_id, WIRE_ARRAY);
+                fixed_const += tw + 5;
+                if *boxed {
+                    max_stmts.push(quote! {
+                        for __el in &self.#f_ident {
+                            __sz = __sz.saturating_add(2usize).saturating_add(<#ty as #krate::Message>::__omnibuf_max_wire_size(&**__el));
+                        }
+                    });
+                } else {
+                    max_stmts.push(quote! {
+                        for __el in &self.#f_ident {
+                            __sz = __sz.saturating_add(2usize).saturating_add(<#ty as #krate::Message>::__omnibuf_max_wire_size(__el));
+                        }
+                    });
+                }
+                let fn_ident = if *boxed {
+                    quote!(raw_write_box_sub_msg_vec)
+                } else {
+                    quote!(raw_write_sub_msg_vec)
+                };
+                let stmt = quote! {
+                    ptr = #krate::codec::#fn_ident(ptr, #f_id, &self.#f_ident, deterministic);
+                };
+                if cf.omit_empty {
+                    write_stmts.push(quote! {
+                        if !#krate::codec::IsEmpty::is_omnibuf_empty(&self.#f_ident) {
+                            #stmt
+                        }
+                    });
+                } else {
+                    write_stmts.push(stmt);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let max_body = if max_stmts.is_empty() {
+        quote!(#fixed_const)
+    } else {
+        quote! {
+            let mut __sz = #fixed_const;
+            #(#max_stmts)*
+            __sz
+        }
+    };
+
+    quote! {
+        #[inline(always)]
+        fn __omnibuf_max_wire_size(&self) -> usize {
+            #max_body
+        }
+
+        #[inline(always)]
+        unsafe fn __omnibuf_encode_raw(&self, mut ptr: *mut u8, deterministic: bool) -> *mut u8 {
+            let _ = deterministic;
+            #[allow(clippy::undocumented_unsafe_blocks)]
+            unsafe {
+                #(#write_stmts)*
+            }
+            ptr
+        }
+    }
+}
+
+fn gen_clear_clauses_if_not_merge(
+    krate: &syn::Path,
+    cf: &CompiledField,
+) -> (TokenStream2, TokenStream2) {
+    let f_ident = &cf.ident;
+    match &cf.shape {
+        FieldShape::ScalarVec { .. }
+        | FieldShape::BuffaEnumVec { .. }
+        | FieldShape::SubMsgVec { .. }
+        | FieldShape::NestedVec { .. }
+        | FieldShape::Map { .. } => (
+            quote! { else if !merge && !self.#f_ident.is_empty() { self.#f_ident.clear(); } },
+            quote! { if !merge && !self.#f_ident.is_empty() { self.#f_ident.clear(); } },
+        ),
+        FieldShape::OptScalar { .. }
+        | FieldShape::OptBuffaEnum { .. }
+        | FieldShape::OptSubMsg { .. }
+        | FieldShape::Oneof { .. } => (
+            quote! { else if !merge && self.#f_ident.is_some() { self.#f_ident = ::core::option::Option::None; } },
+            quote! { if !merge && self.#f_ident.is_some() { self.#f_ident = ::core::option::Option::None; } },
+        ),
+        _ => {
+            let clear_stmt = gen_clear_field(krate, cf);
+            (
+                quote! { else if !merge { #clear_stmt } },
+                quote! { if !merge { #clear_stmt } },
+            )
+        }
+    }
+}
+
+fn gen_fast_decode_stmt(
+    krate: &syn::Path,
+    cf: &CompiledField,
+    else_clear: &TokenStream2,
+) -> Option<TokenStream2> {
     let f_ident = &cf.ident;
     let f_id = cf.id;
 
@@ -2534,14 +2905,14 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
             Some(quote! {
                 if dec.consume_tag1(#b) {
                     #body
-                }
+                } #else_clear
             })
         } else if tag <= 16_383 {
             let u = ((tag as u16) << 2) | 2;
             Some(quote! {
                 if dec.consume_tag2(#u) {
                     #body
-                }
+                } #else_clear
             })
         } else {
             None
@@ -2561,7 +2932,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                 Some(quote! {
                     if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(#bf, #bt) {
                         self.#f_ident = __b;
-                    }
+                    } #else_clear
                 })
             } else if tt <= 16_383 {
                 let uf = ((tf as u16) << 2) | 2;
@@ -2569,7 +2940,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                 Some(quote! {
                     if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2(#uf, #ut) {
                         self.#f_ident = __b;
-                    }
+                    } #else_clear
                 })
             } else {
                 None
@@ -2587,7 +2958,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                 Some(quote! {
                     if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(#bf, #bt) {
                         self.#f_ident = ::core::option::Option::Some(__b);
-                    }
+                    } #else_clear
                 })
             } else if tt <= 16_383 {
                 let uf = ((tf as u16) << 2) | 2;
@@ -2595,7 +2966,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                 Some(quote! {
                     if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2(#uf, #ut) {
                         self.#f_ident = ::core::option::Option::Some(__b);
-                    }
+                    } #else_clear
                 })
             } else {
                 None
@@ -2658,7 +3029,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                 WIRE_SUB_MSG,
                 quote! {
                     let sub_bytes = dec.read_container(0)?;
-                    (#target).decode_omnibuf_at_depth(sub_bytes, depth + 1, true)?;
+                    (#target).decode_omnibuf_at_depth(sub_bytes, depth + 1, merge)?;
                 },
             )
         }
@@ -2677,7 +3048,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                         dec.data(),
                         pos,
                         depth,
-                        true,
+                        merge,
                     )?;
                     dec.set_position(next_pos);
                 },
@@ -2692,13 +3063,13 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                     dec.data(),
                     pos,
                     depth,
-                    true,
+                    merge,
                 )?;
                 dec.set_position(next_pos);
             },
         ),
         FieldShape::ScalarVec { scalar, elem_wt } => {
-            let body = gen_read_scalar_vec_body(krate, f_ident, *scalar, *elem_wt);
+            let body = gen_read_scalar_vec_body(krate, f_ident, *scalar, *elem_wt, quote!(!merge));
             wrap_tag(WIRE_ARRAY, body)
         }
         FieldShape::BuffaEnumVec { enum_ty } => wrap_tag(
@@ -2711,7 +3082,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                     pos,
                     depth,
                     #WIRE_SINT,
-                    false,
+                    !merge,
                     |b, p| #krate::codec::read_buffa_enum_elem::<#enum_ty>(b, p),
                 )?;
                 dec.set_position(next_pos);
@@ -2732,7 +3103,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                         dec.data(),
                         pos,
                         depth,
-                        false,
+                        !merge,
                     )?;
                     dec.set_position(next_pos);
                 },
@@ -2751,7 +3122,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                         pos,
                         depth,
                         #elem_wt,
-                        false,
+                        !merge,
                         #elem_reader,
                     )?;
                     dec.set_position(next_pos);
@@ -2783,7 +3154,7 @@ fn gen_fast_decode_stmt(krate: &syn::Path, cf: &CompiledField) -> Option<TokenSt
                             pos,
                             depth,
                             wire_types: #krate::codec::MapWireTypes::new(#key_wt, #val_wt),
-                            reset: false,
+                            reset: !merge,
                         },
                         |b, p| #read_key,
                         #val_reader,
@@ -2801,6 +3172,7 @@ fn gen_read_scalar_vec_body(
     f_ident: &Ident,
     scalar: ScalarType,
     elem_wt: u8,
+    reset_expr: TokenStream2,
 ) -> TokenStream2 {
     let specialized = match (scalar, elem_wt) {
         (ScalarType::U32, WIRE_UINT) => Some(quote!(read_uint32_vec_field)),
@@ -2824,7 +3196,7 @@ fn gen_read_scalar_vec_body(
                 dec.data(),
                 pos,
                 depth,
-                false,
+                #reset_expr,
             )?;
             dec.set_position(next_pos);
         }
@@ -2838,7 +3210,7 @@ fn gen_read_scalar_vec_body(
                 pos,
                 depth,
                 #elem_wt,
-                false,
+                #reset_expr,
                 |b, p| #read_elem,
             )?;
             dec.set_position(next_pos);
@@ -2976,7 +3348,7 @@ fn gen_decode_arm(krate: &syn::Path, cf: &CompiledField) -> TokenStream2 {
             }
         }
         FieldShape::ScalarVec { scalar, elem_wt } => {
-            let body = gen_read_scalar_vec_body(krate, f_ident, *scalar, *elem_wt);
+            let body = gen_read_scalar_vec_body(krate, f_ident, *scalar, *elem_wt, quote!(false));
             quote! {
                 #f_id if wt == #WIRE_ARRAY => {
                     #body

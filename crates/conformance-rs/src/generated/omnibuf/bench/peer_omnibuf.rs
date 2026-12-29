@@ -15,7 +15,22 @@ pub struct Location {
 impl Location {
     #[inline]
     pub fn marshal_omnibuf(&self) -> ::std::vec::Vec<u8> {
-        let cap = <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128);
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let mut dst = ::std::vec::Vec::with_capacity(max_sz + 8);
+            // SAFETY: `max_sz <= 16_383` guarantees 2-byte container headers and `dst` has >= `max_sz + 8` writable bytes.
+            unsafe {
+                let start = dst.as_mut_ptr();
+                let end = <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, true);
+                dst.set_len(end.offset_from(start) as usize);
+            }
+            return dst;
+        }
+        let cap = if max_sz < usize::MAX {
+            max_sz.saturating_add(32)
+        } else {
+            <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128)
+        };
         let mut dst = ::std::vec::Vec::with_capacity(cap);
         self.marshal_omnibuf_append(&mut dst);
         dst
@@ -30,9 +45,63 @@ impl Location {
     pub fn unmarshal_omnibuf(&mut self, data: &[u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::Message>::decode_omnibuf(self, data)
     }
+
+    #[inline]
+    pub fn get_region(&self) -> &str {
+        self.region.as_str()
+    }
+
+    #[inline]
+    pub fn get_datacenter(&self) -> &str {
+        self.datacenter.as_str()
+    }
+
+    #[inline]
+    pub fn get_city(&self) -> &str {
+        self.city.as_str()
+    }
+
+    #[inline]
+    pub fn get_rack(&self) -> u32 {
+        self.rack
+    }
+
+    #[inline]
+    pub fn get_latitude(&self) -> f32 {
+        self.latitude
+    }
+
+    #[inline]
+    pub fn get_longitude(&self) -> f32 {
+        self.longitude
+    }
 }
 
 impl ::omnibuf::Message for Location {
+    #[inline(always)]
+    fn __omnibuf_max_wire_size(&self) -> usize {
+        let mut __sz = 29usize;
+        __sz = __sz.saturating_add(self.region.len());
+        __sz = __sz.saturating_add(self.datacenter.len());
+        __sz = __sz.saturating_add(self.city.len());
+        __sz
+    }
+
+    #[inline(always)]
+    unsafe fn __omnibuf_encode_raw(&self, mut ptr: *mut u8, deterministic: bool) -> *mut u8 {
+        let _ = deterministic;
+        // SAFETY: Caller guarantees `__omnibuf_max_wire_size(self) <= 16_383` and `ptr` has >= `max_wire_size + 8` writable bytes.
+        unsafe {
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 1, self.region.as_str());
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 2, self.datacenter.as_str());
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 3, self.city.as_str());
+            ptr = ::omnibuf::codec::raw_write_uint(ptr, 4, u64::from(self.rack));
+            ptr = ::omnibuf::codec::raw_write_float32(ptr, 5, self.latitude);
+            ptr = ::omnibuf::codec::raw_write_float32(ptr, 6, self.longitude);
+        }
+        ptr
+    }
+
     #[inline]
     fn encode_omnibuf_append(
         &self,
@@ -40,6 +109,21 @@ impl ::omnibuf::Message for Location {
         deterministic: bool,
     ) -> ::omnibuf::Result<()> {
         let _ = deterministic;
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let len = dst.len();
+            if dst.capacity() - len < max_sz + 8 {
+                dst.reserve(max_sz + 8);
+            }
+            // SAFETY: `max_sz <= 16_383` and `dst` has at least `max_sz + 8` writable bytes at `len`.
+            unsafe {
+                let start = dst.as_mut_ptr().add(len);
+                let end =
+                    <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, deterministic);
+                dst.set_len(len + end.offset_from(start) as usize);
+            }
+            return ::core::result::Result::Ok(());
+        }
         {
             let __max = (50usize)
                 .checked_add(self.region.len())
@@ -69,26 +153,35 @@ impl ::omnibuf::Message for Location {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf();
-        }
         if dec.consume_tag1(53) {
             dec.read_str_into(&mut self.region)?;
+        } else if !merge {
+            self.region.clear();
         }
         if dec.consume_tag1(85) {
             dec.read_str_into(&mut self.datacenter)?;
+        } else if !merge {
+            self.datacenter.clear();
         }
         if dec.consume_tag1(117) {
             dec.read_str_into(&mut self.city)?;
+        } else if !merge {
+            self.city.clear();
         }
         if dec.consume_tag1(129) {
             self.rack = dec.read_uint()? as u32;
+        } else if !merge {
+            self.rack = ::core::default::Default::default();
         }
         if dec.consume_tag1(177) {
             self.latitude = dec.read_float32()?;
+        } else if !merge {
+            self.latitude = ::core::default::Default::default();
         }
         if dec.consume_tag1(209) {
             self.longitude = dec.read_float32()?;
+        } else if !merge {
+            self.longitude = ::core::default::Default::default();
         }
         if dec.is_empty() {
             return ::core::result::Result::Ok(());
@@ -213,10 +306,40 @@ impl<'a> LocationBorrowed<'a> {
     pub fn unmarshal_omnibuf(&mut self, data: &'a [u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)
     }
+
+    #[inline]
+    pub fn get_region(&self) -> &'a str {
+        self.region
+    }
+
+    #[inline]
+    pub fn get_datacenter(&self) -> &'a str {
+        self.datacenter
+    }
+
+    #[inline]
+    pub fn get_city(&self) -> &'a str {
+        self.city
+    }
+
+    #[inline]
+    pub fn get_rack(&self) -> u32 {
+        self.rack
+    }
+
+    #[inline]
+    pub fn get_latitude(&self) -> f32 {
+        self.latitude
+    }
+
+    #[inline]
+    pub fn get_longitude(&self) -> f32 {
+        self.longitude
+    }
 }
 
 impl<'a> ::omnibuf::DecodeBorrowed<'a> for LocationBorrowed<'a> {
-    #[inline]
+    #[inline(always)]
     fn decode_omnibuf_borrowed_at_depth(
         &mut self,
         data: &'a [u8],
@@ -224,33 +347,76 @@ impl<'a> ::omnibuf::DecodeBorrowed<'a> for LocationBorrowed<'a> {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf_borrowed();
+        if dec.consume_tag1(53) {
+            self.region = dec.read_str()?;
+        } else if !merge {
+            self.region = "";
         }
-        while let ::core::option::Option::Some((fnum, wt)) = dec.next_tag()? {
-            match fnum {
-                1 if wt == 10 => {
-                    self.region = dec.read_str()?;
+        if dec.consume_tag1(85) {
+            self.datacenter = dec.read_str()?;
+        } else if !merge {
+            self.datacenter = "";
+        }
+        if dec.consume_tag1(117) {
+            self.city = dec.read_str()?;
+        } else if !merge {
+            self.city = "";
+        }
+        if dec.consume_tag1(129) {
+            self.rack = dec.read_uint()? as u32;
+        } else if !merge {
+            self.rack = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(177) {
+            self.latitude = dec.read_float32()?;
+        } else if !merge {
+            self.latitude = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(209) {
+            self.longitude = dec.read_float32()?;
+        } else if !merge {
+            self.longitude = ::core::default::Default::default();
+        }
+        if dec.is_empty() {
+            return ::core::result::Result::Ok(());
+        }
+        #[cold]
+        #[inline(never)]
+        fn decode_slow<'a>(
+            this: &mut LocationBorrowed<'a>,
+            data: &'a [u8],
+            pos: usize,
+            depth: usize,
+        ) -> ::omnibuf::Result<()> {
+            let _ = depth;
+            let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
+            dec.set_position(pos);
+            while let ::core::option::Option::Some(raw_tag) = dec.next_raw_tag()? {
+                match raw_tag {
+                    26 => {
+                        this.region = dec.read_str()?;
+                    }
+                    42 => {
+                        this.datacenter = dec.read_str()?;
+                    }
+                    58 => {
+                        this.city = dec.read_str()?;
+                    }
+                    64 => {
+                        this.rack = dec.read_uint()? as u32;
+                    }
+                    88 => {
+                        this.latitude = dec.read_float32()?;
+                    }
+                    104 => {
+                        this.longitude = dec.read_float32()?;
+                    }
+                    _ => dec.skip_unknown((raw_tag >> 4) as u32, (raw_tag & 0x0F) as u8)?,
                 }
-                2 if wt == 10 => {
-                    self.datacenter = dec.read_str()?;
-                }
-                3 if wt == 10 => {
-                    self.city = dec.read_str()?;
-                }
-                4 if wt == 0 => {
-                    self.rack = dec.read_uint()? as u32;
-                }
-                5 if wt == 8 => {
-                    self.latitude = dec.read_float32()?;
-                }
-                6 if wt == 8 => {
-                    self.longitude = dec.read_float32()?;
-                }
-                _ => dec.skip_unknown(fnum, wt)?,
             }
+            ::core::result::Result::Ok(())
         }
-        ::core::result::Result::Ok(())
+        decode_slow(self, dec.data(), dec.position(), depth)
     }
 }
 
@@ -390,7 +556,7 @@ impl<'a> OpaqueLocation<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_rack);
         }
-        self.dir.read_uint(&self.raw, 4).unwrap_or(0) as u32
+        self.dir.read_uint(&self.raw, 4).map_or(0u32, |v| v as u32)
     }
     #[inline]
     pub fn set_rack(&mut self, v: u32) {
@@ -406,7 +572,7 @@ impl<'a> OpaqueLocation<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_latitude);
         }
-        self.dir.read_float32(&self.raw, 5).unwrap_or(0.0)
+        self.dir.read_float32(&self.raw, 5).unwrap_or(0.0_f32)
     }
     #[inline]
     pub fn set_latitude(&mut self, v: f32) {
@@ -422,7 +588,7 @@ impl<'a> OpaqueLocation<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_longitude);
         }
-        self.dir.read_float32(&self.raw, 6).unwrap_or(0.0)
+        self.dir.read_float32(&self.raw, 6).unwrap_or(0.0_f32)
     }
     #[inline]
     pub fn set_longitude(&mut self, v: f32) {
@@ -517,7 +683,22 @@ pub struct Neighbor {
 impl Neighbor {
     #[inline]
     pub fn marshal_omnibuf(&self) -> ::std::vec::Vec<u8> {
-        let cap = <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128);
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let mut dst = ::std::vec::Vec::with_capacity(max_sz + 8);
+            // SAFETY: `max_sz <= 16_383` guarantees 2-byte container headers and `dst` has >= `max_sz + 8` writable bytes.
+            unsafe {
+                let start = dst.as_mut_ptr();
+                let end = <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, true);
+                dst.set_len(end.offset_from(start) as usize);
+            }
+            return dst;
+        }
+        let cap = if max_sz < usize::MAX {
+            max_sz.saturating_add(32)
+        } else {
+            <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128)
+        };
         let mut dst = ::std::vec::Vec::with_capacity(cap);
         self.marshal_omnibuf_append(&mut dst);
         dst
@@ -532,9 +713,49 @@ impl Neighbor {
     pub fn unmarshal_omnibuf(&mut self, data: &[u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::Message>::decode_omnibuf(self, data)
     }
+
+    #[inline]
+    pub fn get_peer_asn(&self) -> u32 {
+        self.peer_asn
+    }
+
+    #[inline]
+    pub fn get_router(&self) -> &str {
+        self.router.as_str()
+    }
+
+    #[inline]
+    pub fn get_latency_us(&self) -> u32 {
+        self.latency_us
+    }
+
+    #[inline]
+    pub fn get_established(&self) -> bool {
+        self.established
+    }
 }
 
 impl ::omnibuf::Message for Neighbor {
+    #[inline(always)]
+    fn __omnibuf_max_wire_size(&self) -> usize {
+        let mut __sz = 24usize;
+        __sz = __sz.saturating_add(self.router.len());
+        __sz
+    }
+
+    #[inline(always)]
+    unsafe fn __omnibuf_encode_raw(&self, mut ptr: *mut u8, deterministic: bool) -> *mut u8 {
+        let _ = deterministic;
+        // SAFETY: Caller guarantees `__omnibuf_max_wire_size(self) <= 16_383` and `ptr` has >= `max_wire_size + 8` writable bytes.
+        unsafe {
+            ptr = ::omnibuf::codec::raw_write_uint(ptr, 1, u64::from(self.peer_asn));
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 2, self.router.as_str());
+            ptr = ::omnibuf::codec::raw_write_uint(ptr, 3, u64::from(self.latency_us));
+            ptr = ::omnibuf::codec::raw_write_bool(ptr, 4, self.established);
+        }
+        ptr
+    }
+
     #[inline]
     fn encode_omnibuf_append(
         &self,
@@ -542,6 +763,21 @@ impl ::omnibuf::Message for Neighbor {
         deterministic: bool,
     ) -> ::omnibuf::Result<()> {
         let _ = deterministic;
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let len = dst.len();
+            if dst.capacity() - len < max_sz + 8 {
+                dst.reserve(max_sz + 8);
+            }
+            // SAFETY: `max_sz <= 16_383` and `dst` has at least `max_sz + 8` writable bytes at `len`.
+            unsafe {
+                let start = dst.as_mut_ptr().add(len);
+                let end =
+                    <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, deterministic);
+                dst.set_len(len + end.offset_from(start) as usize);
+            }
+            return ::core::result::Result::Ok(());
+        }
         {
             let __max = (31usize)
                 .checked_add(self.router.len())
@@ -567,20 +803,25 @@ impl ::omnibuf::Message for Neighbor {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf();
-        }
         if dec.consume_tag1(33) {
             self.peer_asn = dec.read_uint()? as u32;
+        } else if !merge {
+            self.peer_asn = ::core::default::Default::default();
         }
         if dec.consume_tag1(85) {
             dec.read_str_into(&mut self.router)?;
+        } else if !merge {
+            self.router.clear();
         }
         if dec.consume_tag1(97) {
             self.latency_us = dec.read_uint()? as u32;
+        } else if !merge {
+            self.latency_us = ::core::default::Default::default();
         }
         if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(133, 135) {
             self.established = __b;
+        } else if !merge {
+            self.established = ::core::default::Default::default();
         }
         if dec.is_empty() {
             return ::core::result::Result::Ok(());
@@ -688,10 +929,30 @@ impl<'a> NeighborBorrowed<'a> {
     pub fn unmarshal_omnibuf(&mut self, data: &'a [u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)
     }
+
+    #[inline]
+    pub fn get_peer_asn(&self) -> u32 {
+        self.peer_asn
+    }
+
+    #[inline]
+    pub fn get_router(&self) -> &'a str {
+        self.router
+    }
+
+    #[inline]
+    pub fn get_latency_us(&self) -> u32 {
+        self.latency_us
+    }
+
+    #[inline]
+    pub fn get_established(&self) -> bool {
+        self.established
+    }
 }
 
 impl<'a> ::omnibuf::DecodeBorrowed<'a> for NeighborBorrowed<'a> {
-    #[inline]
+    #[inline(always)]
     fn decode_omnibuf_borrowed_at_depth(
         &mut self,
         data: &'a [u8],
@@ -699,29 +960,63 @@ impl<'a> ::omnibuf::DecodeBorrowed<'a> for NeighborBorrowed<'a> {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf_borrowed();
+        if dec.consume_tag1(33) {
+            self.peer_asn = dec.read_uint()? as u32;
+        } else if !merge {
+            self.peer_asn = ::core::default::Default::default();
         }
-        while let ::core::option::Option::Some((fnum, wt)) = dec.next_tag()? {
-            match fnum {
-                1 if wt == 0 => {
-                    self.peer_asn = dec.read_uint()? as u32;
+        if dec.consume_tag1(85) {
+            self.router = dec.read_str()?;
+        } else if !merge {
+            self.router = "";
+        }
+        if dec.consume_tag1(97) {
+            self.latency_us = dec.read_uint()? as u32;
+        } else if !merge {
+            self.latency_us = ::core::default::Default::default();
+        }
+        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(133, 135) {
+            self.established = __b;
+        } else if !merge {
+            self.established = ::core::default::Default::default();
+        }
+        if dec.is_empty() {
+            return ::core::result::Result::Ok(());
+        }
+        #[cold]
+        #[inline(never)]
+        fn decode_slow<'a>(
+            this: &mut NeighborBorrowed<'a>,
+            data: &'a [u8],
+            pos: usize,
+            depth: usize,
+        ) -> ::omnibuf::Result<()> {
+            let _ = depth;
+            let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
+            dec.set_position(pos);
+            while let ::core::option::Option::Some(raw_tag) = dec.next_raw_tag()? {
+                match raw_tag {
+                    16 => {
+                        this.peer_asn = dec.read_uint()? as u32;
+                    }
+                    42 => {
+                        this.router = dec.read_str()?;
+                    }
+                    48 => {
+                        this.latency_us = dec.read_uint()? as u32;
+                    }
+                    66 => {
+                        this.established = false;
+                    }
+                    67 => {
+                        this.established = true;
+                    }
+                    _ => dec.skip_unknown((raw_tag >> 4) as u32, (raw_tag & 0x0F) as u8)?,
                 }
-                2 if wt == 10 => {
-                    self.router = dec.read_str()?;
-                }
-                3 if wt == 0 => {
-                    self.latency_us = dec.read_uint()? as u32;
-                }
-                4 if wt == ::omnibuf::wire::WIRE_BOOL_FALSE
-                    || wt == ::omnibuf::wire::WIRE_BOOL_TRUE =>
-                {
-                    self.established = wt == ::omnibuf::wire::WIRE_BOOL_TRUE;
-                }
-                _ => dec.skip_unknown(fnum, wt)?,
             }
+            ::core::result::Result::Ok(())
         }
-        ::core::result::Result::Ok(())
+        decode_slow(self, dec.data(), dec.position(), depth)
     }
 }
 
@@ -811,7 +1106,7 @@ impl<'a> OpaqueNeighbor<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_peer_asn);
         }
-        self.dir.read_uint(&self.raw, 1).unwrap_or(0) as u32
+        self.dir.read_uint(&self.raw, 1).map_or(0u32, |v| v as u32)
     }
     #[inline]
     pub fn set_peer_asn(&mut self, v: u32) {
@@ -843,7 +1138,7 @@ impl<'a> OpaqueNeighbor<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_latency_us);
         }
-        self.dir.read_uint(&self.raw, 3).unwrap_or(0) as u32
+        self.dir.read_uint(&self.raw, 3).map_or(0u32, |v| v as u32)
     }
     #[inline]
     pub fn set_latency_us(&mut self, v: u32) {
@@ -955,7 +1250,22 @@ pub struct PeerUpdate {
 impl PeerUpdate {
     #[inline]
     pub fn marshal_omnibuf(&self) -> ::std::vec::Vec<u8> {
-        let cap = <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128);
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let mut dst = ::std::vec::Vec::with_capacity(max_sz + 8);
+            // SAFETY: `max_sz <= 16_383` guarantees 2-byte container headers and `dst` has >= `max_sz + 8` writable bytes.
+            unsafe {
+                let start = dst.as_mut_ptr();
+                let end = <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, true);
+                dst.set_len(end.offset_from(start) as usize);
+            }
+            return dst;
+        }
+        let cap = if max_sz < usize::MAX {
+            max_sz.saturating_add(32)
+        } else {
+            <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128)
+        };
         let mut dst = ::std::vec::Vec::with_capacity(cap);
         self.marshal_omnibuf_append(&mut dst);
         dst
@@ -969,6 +1279,41 @@ impl PeerUpdate {
     #[inline]
     pub fn unmarshal_omnibuf(&mut self, data: &[u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::Message>::decode_omnibuf(self, data)
+    }
+
+    #[inline]
+    pub fn get_asn(&self) -> u32 {
+        self.asn
+    }
+
+    #[inline]
+    pub fn get_router_id(&self) -> &str {
+        self.router_id.as_str()
+    }
+
+    #[inline]
+    pub fn get_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn get_uptime_sec(&self) -> u64 {
+        self.uptime_sec
+    }
+
+    #[inline]
+    pub fn get_rssi_dbm(&self) -> i32 {
+        self.rssi_dbm
+    }
+
+    #[inline]
+    pub fn get_cpu_load(&self) -> f64 {
+        self.cpu_load
+    }
+
+    #[inline]
+    pub fn get_sequence(&self) -> u64 {
+        self.sequence
     }
 
     fn __omnibuf_base_schema_meta() -> ::omnibuf::SchemaMeta {
@@ -996,6 +1341,51 @@ impl PeerUpdate {
 }
 
 impl ::omnibuf::Message for PeerUpdate {
+    #[inline(always)]
+    fn __omnibuf_max_wire_size(&self) -> usize {
+        let mut __sz = 74usize;
+        __sz = __sz.saturating_add(self.router_id.len());
+        for __el in &self.tags {
+            __sz = __sz.saturating_add(2usize).saturating_add(__el.len());
+        }
+        __sz = __sz.saturating_add(self.prefixes.len().saturating_mul(9));
+        if let ::core::option::Option::Some(ref __s) = self.location {
+            __sz = __sz.saturating_add(4usize).saturating_add(
+                <Location as ::omnibuf::Message>::__omnibuf_max_wire_size(__s),
+            );
+        }
+        for __el in &self.neighbors {
+            __sz = __sz.saturating_add(2usize).saturating_add(
+                <Neighbor as ::omnibuf::Message>::__omnibuf_max_wire_size(__el),
+            );
+        }
+        __sz
+    }
+
+    #[inline(always)]
+    unsafe fn __omnibuf_encode_raw(&self, mut ptr: *mut u8, deterministic: bool) -> *mut u8 {
+        let _ = deterministic;
+        // SAFETY: Caller guarantees `__omnibuf_max_wire_size(self) <= 16_383` and `ptr` has >= `max_wire_size + 8` writable bytes.
+        unsafe {
+            ptr = ::omnibuf::codec::raw_write_uint(ptr, 1, u64::from(self.asn));
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 2, self.router_id.as_str());
+            ptr = ::omnibuf::codec::raw_write_bool(ptr, 3, self.active);
+            ptr = ::omnibuf::codec::raw_write_uint(ptr, 4, self.uptime_sec);
+            ptr = ::omnibuf::codec::raw_write_sint(ptr, 5, i64::from(self.rssi_dbm));
+            ptr = ::omnibuf::codec::raw_write_float64(ptr, 6, self.cpu_load);
+            ptr = ::omnibuf::codec::raw_write_string_vec(ptr, 7, &self.tags);
+            ptr = ::omnibuf::codec::raw_write_varint_vec(ptr, 8, 0, &self.prefixes, |item| {
+                u64::from(*item)
+            });
+            if let ::core::option::Option::Some(ref sub) = self.location {
+                ptr = ::omnibuf::codec::raw_write_sub_msg(ptr, 9, sub, deterministic);
+            }
+            ptr = ::omnibuf::codec::raw_write_sub_msg_vec(ptr, 10, &self.neighbors, deterministic);
+            ptr = ::omnibuf::codec::raw_write_uint(ptr, 11, self.sequence);
+        }
+        ptr
+    }
+
     #[inline]
     fn encode_omnibuf_append(
         &self,
@@ -1003,6 +1393,21 @@ impl ::omnibuf::Message for PeerUpdate {
         deterministic: bool,
     ) -> ::omnibuf::Result<()> {
         let _ = deterministic;
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let len = dst.len();
+            if dst.capacity() - len < max_sz + 8 {
+                dst.reserve(max_sz + 8);
+            }
+            // SAFETY: `max_sz <= 16_383` and `dst` has at least `max_sz + 8` writable bytes at `len`.
+            unsafe {
+                let start = dst.as_mut_ptr().add(len);
+                let end =
+                    <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, deterministic);
+                dst.set_len(len + end.offset_from(start) as usize);
+            }
+            return ::core::result::Result::Ok(());
+        }
         {
             let __max = (50usize)
                 .checked_add(self.router_id.len())
@@ -1039,26 +1444,35 @@ impl ::omnibuf::Message for PeerUpdate {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf();
-        }
         if dec.consume_tag1(33) {
             self.asn = dec.read_uint()? as u32;
+        } else if !merge {
+            self.asn = ::core::default::Default::default();
         }
         if dec.consume_tag1(85) {
             dec.read_str_into(&mut self.router_id)?;
+        } else if !merge {
+            self.router_id.clear();
         }
         if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(101, 103) {
             self.active = __b;
+        } else if !merge {
+            self.active = ::core::default::Default::default();
         }
         if dec.consume_tag1(129) {
             self.uptime_sec = dec.read_uint()?;
+        } else if !merge {
+            self.uptime_sec = ::core::default::Default::default();
         }
         if dec.consume_tag1(163) {
             self.rssi_dbm = dec.read_sint()? as i32;
+        } else if !merge {
+            self.rssi_dbm = ::core::default::Default::default();
         }
         if dec.consume_tag1(211) {
             self.cpu_load = dec.read_float64()?;
+        } else if !merge {
+            self.cpu_load = ::core::default::Default::default();
         }
         if dec.consume_tag1(251) {
             let pos = dec.position();
@@ -1067,9 +1481,11 @@ impl ::omnibuf::Message for PeerUpdate {
                 dec.data(),
                 pos,
                 depth,
-                false,
+                !merge,
             )?;
             dec.set_position(next_pos);
+        } else if !merge && !self.tags.is_empty() {
+            self.tags.clear();
         }
         if dec.consume_tag2(566) {
             let pos = dec.position();
@@ -1078,9 +1494,11 @@ impl ::omnibuf::Message for PeerUpdate {
                 dec.data(),
                 pos,
                 depth,
-                false,
+                !merge,
             )?;
             dec.set_position(next_pos);
+        } else if !merge && !self.prefixes.is_empty() {
+            self.prefixes.clear();
         }
         if dec.consume_tag2(626) {
             let pos = dec.position();
@@ -1089,9 +1507,11 @@ impl ::omnibuf::Message for PeerUpdate {
                 dec.data(),
                 pos,
                 depth,
-                true,
+                merge,
             )?;
             dec.set_position(next_pos);
+        } else if !merge && self.location.is_some() {
+            self.location = ::core::option::Option::None;
         }
         if dec.consume_tag2(694) {
             let pos = dec.position();
@@ -1100,12 +1520,16 @@ impl ::omnibuf::Message for PeerUpdate {
                 dec.data(),
                 pos,
                 depth,
-                false,
+                !merge,
             )?;
             dec.set_position(next_pos);
+        } else if !merge && !self.neighbors.is_empty() {
+            self.neighbors.clear();
         }
         if dec.consume_tag2(706) {
             self.sequence = dec.read_uint()?;
+        } else if !merge {
+            self.sequence = ::core::default::Default::default();
         }
         if dec.is_empty() {
             return ::core::result::Result::Ok(());
@@ -1393,6 +1817,41 @@ impl<'a> PeerUpdateBorrowed<'a> {
     pub fn unmarshal_omnibuf(&mut self, data: &'a [u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)
     }
+
+    #[inline]
+    pub fn get_asn(&self) -> u32 {
+        self.asn
+    }
+
+    #[inline]
+    pub fn get_router_id(&self) -> &'a str {
+        self.router_id
+    }
+
+    #[inline]
+    pub fn get_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn get_uptime_sec(&self) -> u64 {
+        self.uptime_sec
+    }
+
+    #[inline]
+    pub fn get_rssi_dbm(&self) -> i32 {
+        self.rssi_dbm
+    }
+
+    #[inline]
+    pub fn get_cpu_load(&self) -> f64 {
+        self.cpu_load
+    }
+
+    #[inline]
+    pub fn get_sequence(&self) -> u64 {
+        self.sequence
+    }
 }
 
 impl<'a> ::omnibuf::DecodeBorrowed<'a> for PeerUpdateBorrowed<'a> {
@@ -1404,86 +1863,183 @@ impl<'a> ::omnibuf::DecodeBorrowed<'a> for PeerUpdateBorrowed<'a> {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf_borrowed();
+        if dec.consume_tag1(33) {
+            self.asn = dec.read_uint()? as u32;
+        } else if !merge {
+            self.asn = ::core::default::Default::default();
         }
-        while let ::core::option::Option::Some((fnum, wt)) = dec.next_tag()? {
-            match fnum {
-                1 if wt == 0 => {
-                    self.asn = dec.read_uint()? as u32;
+        if dec.consume_tag1(85) {
+            self.router_id = dec.read_str()?;
+        } else if !merge {
+            self.router_id = "";
+        }
+        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(101, 103) {
+            self.active = __b;
+        } else if !merge {
+            self.active = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(129) {
+            self.uptime_sec = dec.read_uint()?;
+        } else if !merge {
+            self.uptime_sec = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(163) {
+            self.rssi_dbm = dec.read_sint()? as i32;
+        } else if !merge {
+            self.rssi_dbm = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(211) {
+            self.cpu_load = dec.read_float64()?;
+        } else if !merge {
+            self.cpu_load = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(251) {
+            let pos = dec.position();
+            let next_pos = ::omnibuf::codec::read_str_borrowed_vec_field(
+                &mut self.tags,
+                dec.data(),
+                pos,
+                depth,
+                !merge,
+            )?;
+            dec.set_position(next_pos);
+        } else if !merge && !self.tags.is_empty() {
+            self.tags.clear();
+        }
+        if dec.consume_tag2(566) {
+            let pos = dec.position();
+            let next_pos = ::omnibuf::codec::read_uint32_vec_field(
+                &mut self.prefixes,
+                dec.data(),
+                pos,
+                depth,
+                !merge,
+            )?;
+            dec.set_position(next_pos);
+        } else if !merge && !self.prefixes.is_empty() {
+            self.prefixes.clear();
+        }
+        if dec.consume_tag2(626) {
+            let pos = dec.position();
+            let next_pos = ::omnibuf::codec::read_opt_sub_msg_borrowed_field(
+                &mut self.location,
+                dec.data(),
+                pos,
+                depth,
+                merge,
+            )?;
+            dec.set_position(next_pos);
+        } else if !merge && self.location.is_some() {
+            self.location = ::core::option::Option::None;
+        }
+        if dec.consume_tag2(694) {
+            let pos = dec.position();
+            let next_pos = ::omnibuf::codec::read_sub_msg_borrowed_vec_field(
+                &mut self.neighbors,
+                dec.data(),
+                pos,
+                depth,
+                !merge,
+            )?;
+            dec.set_position(next_pos);
+        } else if !merge && !self.neighbors.is_empty() {
+            self.neighbors.clear();
+        }
+        if dec.consume_tag2(706) {
+            self.sequence = dec.read_uint()?;
+        } else if !merge {
+            self.sequence = ::core::default::Default::default();
+        }
+        if dec.is_empty() {
+            return ::core::result::Result::Ok(());
+        }
+        #[cold]
+        #[inline(never)]
+        fn decode_slow<'a>(
+            this: &mut PeerUpdateBorrowed<'a>,
+            data: &'a [u8],
+            pos: usize,
+            depth: usize,
+        ) -> ::omnibuf::Result<()> {
+            let _ = depth;
+            let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
+            dec.set_position(pos);
+            while let ::core::option::Option::Some(raw_tag) = dec.next_raw_tag()? {
+                match raw_tag {
+                    16 => {
+                        this.asn = dec.read_uint()? as u32;
+                    }
+                    42 => {
+                        this.router_id = dec.read_str()?;
+                    }
+                    50 => {
+                        this.active = false;
+                    }
+                    51 => {
+                        this.active = true;
+                    }
+                    64 => {
+                        this.uptime_sec = dec.read_uint()?;
+                    }
+                    81 => {
+                        this.rssi_dbm = dec.read_sint()? as i32;
+                    }
+                    105 => {
+                        this.cpu_load = dec.read_float64()?;
+                    }
+                    125 => {
+                        let pos = dec.position();
+                        let next_pos = ::omnibuf::codec::read_str_borrowed_vec_field(
+                            &mut this.tags,
+                            dec.data(),
+                            pos,
+                            depth,
+                            false,
+                        )?;
+                        dec.set_position(next_pos);
+                    }
+                    141 => {
+                        let pos = dec.position();
+                        let next_pos = ::omnibuf::codec::read_uint32_vec_field(
+                            &mut this.prefixes,
+                            dec.data(),
+                            pos,
+                            depth,
+                            false,
+                        )?;
+                        dec.set_position(next_pos);
+                    }
+                    156 => {
+                        let pos = dec.position();
+                        let next_pos = ::omnibuf::codec::read_opt_sub_msg_borrowed_field(
+                            &mut this.location,
+                            dec.data(),
+                            pos,
+                            depth,
+                            true,
+                        )?;
+                        dec.set_position(next_pos);
+                    }
+                    173 => {
+                        let pos = dec.position();
+                        let next_pos = ::omnibuf::codec::read_sub_msg_borrowed_vec_field(
+                            &mut this.neighbors,
+                            dec.data(),
+                            pos,
+                            depth,
+                            false,
+                        )?;
+                        dec.set_position(next_pos);
+                    }
+                    176 => {
+                        this.sequence = dec.read_uint()?;
+                    }
+                    _ => dec.skip_unknown((raw_tag >> 4) as u32, (raw_tag & 0x0F) as u8)?,
                 }
-                2 if wt == 10 => {
-                    self.router_id = dec.read_str()?;
-                }
-                3 if wt == ::omnibuf::wire::WIRE_BOOL_FALSE
-                    || wt == ::omnibuf::wire::WIRE_BOOL_TRUE =>
-                {
-                    self.active = wt == ::omnibuf::wire::WIRE_BOOL_TRUE;
-                }
-                4 if wt == 0 => {
-                    self.uptime_sec = dec.read_uint()?;
-                }
-                5 if wt == 1 => {
-                    self.rssi_dbm = dec.read_sint()? as i32;
-                }
-                6 if wt == 9 => {
-                    self.cpu_load = dec.read_float64()?;
-                }
-                7 if wt == 13 => {
-                    let pos = dec.position();
-                    let next_pos = ::omnibuf::codec::read_scalar_vec_borrowed_field(
-                        &mut self.tags,
-                        dec.data(),
-                        pos,
-                        depth,
-                        10,
-                        false,
-                        ::omnibuf::codec::read_elem_str_borrowed,
-                    )?;
-                    dec.set_position(next_pos);
-                }
-                8 if wt == 13 => {
-                    let pos = dec.position();
-                    let next_pos = ::omnibuf::codec::read_scalar_vec_borrowed_field(
-                        &mut self.prefixes,
-                        dec.data(),
-                        pos,
-                        depth,
-                        0,
-                        false,
-                        |b, p| ::omnibuf::codec::read_elem_uint(b, p).map(|(v, np)| (v as u32, np)),
-                    )?;
-                    dec.set_position(next_pos);
-                }
-                9 if wt == 12 => {
-                    let pos = dec.position();
-                    let next_pos = ::omnibuf::codec::read_opt_sub_msg_borrowed_field(
-                        &mut self.location,
-                        dec.data(),
-                        pos,
-                        depth,
-                        true,
-                    )?;
-                    dec.set_position(next_pos);
-                }
-                10 if wt == 13 => {
-                    let pos = dec.position();
-                    let next_pos = ::omnibuf::codec::read_sub_msg_borrowed_vec_field(
-                        &mut self.neighbors,
-                        dec.data(),
-                        pos,
-                        depth,
-                        false,
-                    )?;
-                    dec.set_position(next_pos);
-                }
-                11 if wt == 0 => {
-                    self.sequence = dec.read_uint()?;
-                }
-                _ => dec.skip_unknown(fnum, wt)?,
             }
+            ::core::result::Result::Ok(())
         }
-        ::core::result::Result::Ok(())
+        decode_slow(self, dec.data(), dec.position(), depth)
     }
 
     #[inline]
@@ -1605,7 +2161,7 @@ impl<'a> OpaquePeerUpdate<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_asn);
         }
-        self.dir.read_uint(&self.raw, 1).unwrap_or(0) as u32
+        self.dir.read_uint(&self.raw, 1).map_or(0u32, |v| v as u32)
     }
     #[inline]
     pub fn set_asn(&mut self, v: u32) {
@@ -1653,7 +2209,7 @@ impl<'a> OpaquePeerUpdate<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_uptime_sec);
         }
-        self.dir.read_uint(&self.raw, 4).unwrap_or(0)
+        self.dir.read_uint(&self.raw, 4).unwrap_or(0u64)
     }
     #[inline]
     pub fn set_uptime_sec(&mut self, v: u64) {
@@ -1669,7 +2225,7 @@ impl<'a> OpaquePeerUpdate<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_rssi_dbm);
         }
-        self.dir.read_sint(&self.raw, 5).unwrap_or(0) as i32
+        self.dir.read_sint(&self.raw, 5).map_or(0i32, |v| v as i32)
     }
     #[inline]
     pub fn set_rssi_dbm(&mut self, v: i32) {
@@ -1685,7 +2241,7 @@ impl<'a> OpaquePeerUpdate<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_cpu_load);
         }
-        self.dir.read_float64(&self.raw, 6).unwrap_or(0.0)
+        self.dir.read_float64(&self.raw, 6).unwrap_or(0.0_f64)
     }
     #[inline]
     pub fn set_cpu_load(&mut self, v: f64) {
@@ -1899,7 +2455,7 @@ impl<'a> OpaquePeerUpdate<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_sequence);
         }
-        self.dir.read_uint(&self.raw, 11).unwrap_or(0)
+        self.dir.read_uint(&self.raw, 11).unwrap_or(0u64)
     }
     #[inline]
     pub fn set_sequence(&mut self, v: u64) {

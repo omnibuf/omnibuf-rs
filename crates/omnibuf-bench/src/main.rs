@@ -459,6 +459,74 @@ fn checksum_buffa(m: &buffa_pb::PeerUpdate) -> u64 {
 }
 
 #[inline]
+fn checksum_generated_borrowed(m: &generated::PeerUpdateBorrowed<'_>) -> u64 {
+    let mut acc = u64::from(m.asn)
+        .wrapping_add(m.router_id.len() as u64)
+        .wrapping_add(u64::from(m.active))
+        .wrapping_add(m.uptime_sec)
+        .wrapping_add(i64::from(m.rssi_dbm) as u64)
+        .wrapping_add(m.cpu_load.to_bits())
+        .wrapping_add(m.sequence);
+    for t in &m.tags {
+        acc = acc.wrapping_add(t.len() as u64);
+    }
+    for &p in &m.prefixes {
+        acc = acc.wrapping_add(u64::from(p));
+    }
+    if let Some(loc) = &m.location {
+        acc = acc
+            .wrapping_add(loc.region.len() as u64)
+            .wrapping_add(loc.datacenter.len() as u64)
+            .wrapping_add(loc.city.len() as u64)
+            .wrapping_add(u64::from(loc.rack))
+            .wrapping_add(u64::from(loc.latitude.to_bits()))
+            .wrapping_add(u64::from(loc.longitude.to_bits()));
+    }
+    for n in &m.neighbors {
+        acc = acc
+            .wrapping_add(u64::from(n.peer_asn))
+            .wrapping_add(n.router.len() as u64)
+            .wrapping_add(u64::from(n.latency_us))
+            .wrapping_add(u64::from(n.established));
+    }
+    acc
+}
+
+#[inline]
+fn checksum_buffa_view(m: &buffa_pb::PeerUpdateView<'_>) -> u64 {
+    let mut acc = u64::from(m.asn)
+        .wrapping_add(m.router_id.len() as u64)
+        .wrapping_add(u64::from(m.active))
+        .wrapping_add(m.uptime_sec)
+        .wrapping_add(i64::from(m.rssi_dbm) as u64)
+        .wrapping_add(m.cpu_load.to_bits())
+        .wrapping_add(m.sequence);
+    for t in m.tags.iter() {
+        acc = acc.wrapping_add(t.len() as u64);
+    }
+    for &p in m.prefixes.iter() {
+        acc = acc.wrapping_add(u64::from(p));
+    }
+    if let Some(loc) = m.location.as_option() {
+        acc = acc
+            .wrapping_add(loc.region.len() as u64)
+            .wrapping_add(loc.datacenter.len() as u64)
+            .wrapping_add(loc.city.len() as u64)
+            .wrapping_add(u64::from(loc.rack))
+            .wrapping_add(u64::from(loc.latitude.to_bits()))
+            .wrapping_add(u64::from(loc.longitude.to_bits()));
+    }
+    for n in m.neighbors.iter() {
+        acc = acc
+            .wrapping_add(u64::from(n.peer_asn))
+            .wrapping_add(n.router.len() as u64)
+            .wrapping_add(u64::from(n.latency_us))
+            .wrapping_add(u64::from(n.established));
+    }
+    acc
+}
+
+#[inline]
 fn checksum_prost(m: &pb::PeerUpdate) -> u64 {
     let mut acc = u64::from(m.asn)
         .wrapping_add(m.router_id.len() as u64)
@@ -711,9 +779,16 @@ fn main() {
 
     let check_op = generated::OpaquePeerUpdate::new(&omnibuf_bytes);
     assert_eq!(check_op.get_location().get_city(), "Frankfurt");
+    let check_gen_borrowed = generated::PeerUpdateBorrowed::from_omnibuf(&omnibuf_bytes)
+        .expect("generated borrowed decode failed");
+    assert_eq!(
+        checksum_generated_borrowed(&check_gen_borrowed),
+        expected_checksum
+    );
     let check_buffa_view =
         buffa_pb::PeerUpdateView::decode_view(&buffa_bytes).expect("buffa view decode failed");
     assert_eq!(check_buffa_view.location.city, "Frankfurt");
+    assert_eq!(checksum_buffa_view(&check_buffa_view), expected_checksum);
 
     let mut check_splice = generated::OpaquePeerUpdate::new(&omnibuf_bytes);
     assert_eq!(check_splice.get_location().get_city(), "Frankfurt");
@@ -889,30 +964,47 @@ fn main() {
     encode_results.sort_by_key(|r| r.ns_per_op);
 
     // 2. Full Message Decode Speed
+    let mut gen_reuse = generated::PeerUpdate::default();
+    let mut derive_reuse = DerivePeerUpdate::default();
+    let mut buffa_reuse = buffa_pb::PeerUpdate::default();
+    let mut prost_reuse = pb::PeerUpdate::default();
     let mut decode_results = vec![
         measure("OmniBuf (Generated)", None, true, true, || {
-            let mut msg = generated::PeerUpdate::default();
-            msg.unmarshal_omnibuf(black_box(omnibuf_bytes.as_slice()))
+            gen_reuse
+                .unmarshal_omnibuf(black_box(omnibuf_bytes.as_slice()))
                 .unwrap();
-            black_box(checksum_generated(&msg));
-            black_box(msg);
+            black_box(checksum_generated(&gen_reuse));
         }),
         measure("OmniBuf (#[derive(OmniBuf)])", None, true, false, || {
-            let msg: DerivePeerUpdate =
-                omnibuf::from_slice(black_box(omnibuf_bytes.as_slice())).unwrap();
-            black_box(checksum_derive(&msg));
-            black_box(msg);
+            omnibuf::decode_into(black_box(omnibuf_bytes.as_slice()), &mut derive_reuse).unwrap();
+            black_box(checksum_derive(&derive_reuse));
+        }),
+        measure("OmniBuf (Zero-Copy Borrowed)", None, true, false, || {
+            let view =
+                generated::PeerUpdateBorrowed::from_omnibuf(black_box(omnibuf_bytes.as_slice()))
+                    .unwrap();
+            black_box(checksum_generated_borrowed(&view));
+            black_box(view);
+        }),
+        measure("buffa (Zero-Copy View)", None, false, false, || {
+            let view =
+                buffa_pb::PeerUpdateView::decode_view(black_box(buffa_bytes.as_slice())).unwrap();
+            black_box(checksum_buffa_view(&view));
+            black_box(view);
         }),
         measure("buffa (Protobuf)", None, false, false, || {
-            let msg =
-                buffa_pb::PeerUpdate::decode_from_slice(black_box(buffa_bytes.as_slice())).unwrap();
-            black_box(checksum_buffa(&msg));
-            black_box(msg);
+            buffa_reuse.clear();
+            buffa_reuse
+                .merge_from_slice(black_box(buffa_bytes.as_slice()))
+                .unwrap();
+            black_box(checksum_buffa(&buffa_reuse));
         }),
         measure("prost (Protobuf)", None, false, false, || {
-            let msg = pb::PeerUpdate::decode(black_box(prost_bytes.as_slice())).unwrap();
-            black_box(checksum_prost(&msg));
-            black_box(msg);
+            prost_reuse.clear();
+            prost_reuse
+                .merge(black_box(prost_bytes.as_slice()))
+                .unwrap();
+            black_box(checksum_prost(&prost_reuse));
         }),
         measure("rmp-serde (MessagePack)", None, false, false, || {
             let msg: DerivePeerUpdate =
@@ -927,6 +1019,10 @@ fn main() {
             black_box(msg);
         }),
     ];
+    assert_eq!(checksum_generated(&gen_reuse), expected_checksum);
+    assert_eq!(checksum_derive(&derive_reuse), expected_checksum);
+    assert_eq!(checksum_buffa(&buffa_reuse), expected_checksum);
+    assert_eq!(checksum_prost(&prost_reuse), expected_checksum);
     decode_results.sort_by_key(|r| r.ns_per_op);
 
     // 3. Read a Single Nested Field

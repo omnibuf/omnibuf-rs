@@ -92,20 +92,14 @@ pub const fn container_len_width(sub_len: usize) -> usize {
 pub(crate) unsafe fn put_varint_raw(ptr: *mut u8, v: u64) -> usize {
     // SAFETY: Caller guarantees `ptr` is valid for writes of at least 9 bytes.
     unsafe {
-        if v <= 127 {
-            *ptr = ((v as u8) << 1) | 1;
-            1
-        } else if v <= 16_383 {
-            let u = ((v as u16) << 2) | 2;
-            core::ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), ptr, 2);
-            2
-        } else if v <= 536_870_911 {
-            let u = ((v as u32) << 3) | 4;
-            core::ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), ptr, 4);
-            4
+        if v <= 536_870_911 {
+            let k = u32::from(v > 127) + u32::from(v > 16_383);
+            let u = ((v as u32) << (k + 1)) | (1u32 << k);
+            core::ptr::write_unaligned(ptr.cast::<u32>(), u.to_le());
+            1usize << k
         } else {
             *ptr = 0x00;
-            core::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), ptr.add(1), 8);
+            core::ptr::write_unaligned(ptr.add(1).cast::<u64>(), v.to_le());
             9
         }
     }
@@ -186,7 +180,7 @@ pub fn write_fixed_tagged<const N: usize, const W: usize>(
     }
 }
 
-/// Copies `n` bytes from `src` to `dst`, avoiding a `memcpy` call for short slices (`<= 32` bytes).
+/// Copies `n` bytes from `src` to `dst`, avoiding a `memcpy` call for short slices (`<= 64` bytes).
 ///
 /// # Safety
 /// `src` must be valid for reads of `n` bytes, `dst` must be valid for writes of `n` bytes,
@@ -219,6 +213,15 @@ pub(crate) unsafe fn copy_bytes_fast(src: *const u8, dst: *mut u8, n: usize) {
             let v1 = core::ptr::read_unaligned(src.add(n - 16).cast::<u128>());
             core::ptr::write_unaligned(dst.cast::<u128>(), v0);
             core::ptr::write_unaligned(dst.add(n - 16).cast::<u128>(), v1);
+        } else if n <= 64 {
+            let v0 = core::ptr::read_unaligned(src.cast::<u128>());
+            let v1 = core::ptr::read_unaligned(src.add(16).cast::<u128>());
+            let v2 = core::ptr::read_unaligned(src.add(n - 32).cast::<u128>());
+            let v3 = core::ptr::read_unaligned(src.add(n - 16).cast::<u128>());
+            core::ptr::write_unaligned(dst.cast::<u128>(), v0);
+            core::ptr::write_unaligned(dst.add(16).cast::<u128>(), v1);
+            core::ptr::write_unaligned(dst.add(n - 32).cast::<u128>(), v2);
+            core::ptr::write_unaligned(dst.add(n - 16).cast::<u128>(), v3);
         } else {
             core::ptr::copy_nonoverlapping(src, dst, n);
         }
@@ -226,7 +229,7 @@ pub(crate) unsafe fn copy_bytes_fast(src: *const u8, dst: *mut u8, n: usize) {
 }
 
 /// Validates `raw` as UTF-8 and allocates an owned `String`, fusing the ASCII fast path
-/// with register-level writes for short strings (`<= 16` bytes) to avoid redundant loads
+/// with register-level writes for short strings (`<= 64` bytes) to avoid redundant loads
 /// and `memcpy` calls.
 #[inline(always)]
 pub(crate) fn bytes_to_owned_utf8(raw: &[u8]) -> Result<String> {
@@ -290,6 +293,53 @@ pub(crate) fn bytes_to_owned_utf8(raw: &[u8]) -> Result<String> {
                 }
             }
         }
+    } else {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use core::arch::aarch64::{vld1q_u8, vmaxvq_u8, vorrq_u8, vst1q_u8};
+            if n <= 32 {
+                // SAFETY: `17 <= n <= 32`, so `0..16` and `(n-16)..n` are in bounds.
+                let (v0, v1, max) = unsafe {
+                    let v0 = vld1q_u8(src);
+                    let v1 = vld1q_u8(src.add(n - 16));
+                    (v0, v1, vmaxvq_u8(vorrq_u8(v0, v1)))
+                };
+                if max < 0x80 {
+                    let mut v = Vec::<u8>::with_capacity(n);
+                    // SAFETY: `v` has capacity `n` and `v0`/`v1` are validated ASCII bytes.
+                    unsafe {
+                        let dst = v.as_mut_ptr();
+                        vst1q_u8(dst, v0);
+                        vst1q_u8(dst.add(n - 16), v1);
+                        v.set_len(n);
+                        return Ok(String::from_utf8_unchecked(v));
+                    }
+                }
+            } else if n <= 64 {
+                // SAFETY: `33 <= n <= 64`, so all four 16-byte loads are in bounds.
+                let (v0, v1, v2, v3, max) = unsafe {
+                    let v0 = vld1q_u8(src);
+                    let v1 = vld1q_u8(src.add(16));
+                    let v2 = vld1q_u8(src.add(n - 32));
+                    let v3 = vld1q_u8(src.add(n - 16));
+                    let max = vmaxvq_u8(vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)));
+                    (v0, v1, v2, v3, max)
+                };
+                if max < 0x80 {
+                    let mut v = Vec::<u8>::with_capacity(n);
+                    // SAFETY: `v` has capacity `n` and `v0..v3` are validated ASCII bytes.
+                    unsafe {
+                        let dst = v.as_mut_ptr();
+                        vst1q_u8(dst, v0);
+                        vst1q_u8(dst.add(16), v1);
+                        vst1q_u8(dst.add(n - 32), v2);
+                        vst1q_u8(dst.add(n - 16), v3);
+                        v.set_len(n);
+                        return Ok(String::from_utf8_unchecked(v));
+                    }
+                }
+            }
+        }
     }
     if !is_valid_utf8(raw) {
         return Err(Error::InvalidUtf8);
@@ -300,6 +350,163 @@ pub(crate) fn bytes_to_owned_utf8(raw: &[u8]) -> Result<String> {
         copy_bytes_fast(src, v.as_mut_ptr(), n);
         v.set_len(n);
         Ok(String::from_utf8_unchecked(v))
+    }
+}
+
+/// Validates `raw` as UTF-8 and writes it into `slot`, reusing `slot`'s existing heap buffer
+/// with zero allocation and fused register-level ASCII copy when `slot.capacity() >= raw.len()`.
+#[inline(always)]
+pub(crate) fn assign_raw_utf8(slot: &mut String, raw: &[u8]) -> Result<()> {
+    let n = raw.len();
+    if n == 0 {
+        slot.clear();
+        return Ok(());
+    }
+    if slot.capacity() >= n {
+        let src = raw.as_ptr();
+        if n <= 16 {
+            if n >= 8 {
+                // SAFETY: `n >= 8`, so both 0..8 and (n-8)..n are in bounds.
+                let (lo, hi) = unsafe {
+                    (
+                        core::ptr::read_unaligned(src.cast::<u64>()),
+                        core::ptr::read_unaligned(src.add(n - 8).cast::<u64>()),
+                    )
+                };
+                if ((lo | hi) & 0x8080_8080_8080_8080) == 0 {
+                    // SAFETY: `slot.capacity() >= n` and `lo`/`hi` are validated ASCII bytes.
+                    unsafe {
+                        let vec = slot.as_mut_vec();
+                        let dst = vec.as_mut_ptr();
+                        core::ptr::write_unaligned(dst.cast::<u64>(), lo);
+                        core::ptr::write_unaligned(dst.add(n - 8).cast::<u64>(), hi);
+                        vec.set_len(n);
+                    }
+                    return Ok(());
+                }
+            } else if n >= 4 {
+                // SAFETY: `n >= 4`, so both 0..4 and (n-4)..n are in bounds.
+                let (lo, hi) = unsafe {
+                    (
+                        core::ptr::read_unaligned(src.cast::<u32>()),
+                        core::ptr::read_unaligned(src.add(n - 4).cast::<u32>()),
+                    )
+                };
+                if ((lo | hi) & 0x8080_8080) == 0 {
+                    // SAFETY: `slot.capacity() >= n` and `lo`/`hi` are validated ASCII bytes.
+                    unsafe {
+                        let vec = slot.as_mut_vec();
+                        let dst = vec.as_mut_ptr();
+                        core::ptr::write_unaligned(dst.cast::<u32>(), lo);
+                        core::ptr::write_unaligned(dst.add(n - 4).cast::<u32>(), hi);
+                        vec.set_len(n);
+                    }
+                    return Ok(());
+                }
+            } else {
+                // SAFETY: `1 <= n <= 3`.
+                let (b0, bm, b1) = unsafe { (*src, *src.add(n >> 1), *src.add(n - 1)) };
+                if (b0 | bm | b1) < 0x80 {
+                    // SAFETY: `slot.capacity() >= n` and `b0`/`bm`/`b1` are validated ASCII bytes.
+                    unsafe {
+                        let vec = slot.as_mut_vec();
+                        let dst = vec.as_mut_ptr();
+                        *dst = b0;
+                        *dst.add(n >> 1) = bm;
+                        *dst.add(n - 1) = b1;
+                        vec.set_len(n);
+                    }
+                    return Ok(());
+                }
+            }
+        } else {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                use core::arch::aarch64::{vld1q_u8, vmaxvq_u8, vorrq_u8, vst1q_u8};
+                if n <= 32 {
+                    // SAFETY: `17 <= n <= 32`, so `0..16` and `(n-16)..n` are in bounds.
+                    let (v0, v1, max) = unsafe {
+                        let v0 = vld1q_u8(src);
+                        let v1 = vld1q_u8(src.add(n - 16));
+                        (v0, v1, vmaxvq_u8(vorrq_u8(v0, v1)))
+                    };
+                    if max < 0x80 {
+                        // SAFETY: `slot.capacity() >= n` and `v0`/`v1` are validated ASCII bytes.
+                        unsafe {
+                            let vec = slot.as_mut_vec();
+                            let dst = vec.as_mut_ptr();
+                            vst1q_u8(dst, v0);
+                            vst1q_u8(dst.add(n - 16), v1);
+                            vec.set_len(n);
+                        }
+                        return Ok(());
+                    }
+                } else if n <= 64 {
+                    // SAFETY: `33 <= n <= 64`, so all four 16-byte loads are in bounds.
+                    let (v0, v1, v2, v3, max) = unsafe {
+                        let v0 = vld1q_u8(src);
+                        let v1 = vld1q_u8(src.add(16));
+                        let v2 = vld1q_u8(src.add(n - 32));
+                        let v3 = vld1q_u8(src.add(n - 16));
+                        let max = vmaxvq_u8(vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)));
+                        (v0, v1, v2, v3, max)
+                    };
+                    if max < 0x80 {
+                        // SAFETY: `slot.capacity() >= n` and `v0..v3` are validated ASCII bytes.
+                        unsafe {
+                            let vec = slot.as_mut_vec();
+                            let dst = vec.as_mut_ptr();
+                            vst1q_u8(dst, v0);
+                            vst1q_u8(dst.add(16), v1);
+                            vst1q_u8(dst.add(n - 32), v2);
+                            vst1q_u8(dst.add(n - 16), v3);
+                            vec.set_len(n);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if !is_valid_utf8(raw) {
+            return Err(Error::InvalidUtf8);
+        }
+        // SAFETY: `slot.capacity() >= n`, `raw` is validated UTF-8 and disjoint from `slot`.
+        unsafe {
+            let vec = slot.as_mut_vec();
+            copy_bytes_fast(src, vec.as_mut_ptr(), n);
+            vec.set_len(n);
+        }
+        return Ok(());
+    }
+    if slot.capacity() == 0 {
+        *slot = bytes_to_owned_utf8(raw)?;
+    } else {
+        let s = validate_utf8(raw)?;
+        slot.clear();
+        slot.push_str(s);
+    }
+    Ok(())
+}
+
+/// Copies `raw` into `slot`, reusing `slot`'s existing heap buffer when `slot.capacity() >= raw.len()`.
+#[inline(always)]
+pub(crate) fn assign_raw_bytes(slot: &mut Vec<u8>, raw: &[u8]) {
+    let n = raw.len();
+    if n == 0 {
+        slot.clear();
+        return;
+    }
+    if slot.capacity() >= n {
+        // SAFETY: `slot.capacity() >= n` and `raw` is disjoint from `slot`.
+        unsafe {
+            copy_bytes_fast(raw.as_ptr(), slot.as_mut_ptr(), n);
+            slot.set_len(n);
+        }
+    } else if slot.capacity() == 0 {
+        *slot = bytes_to_owned_vec(raw);
+    } else {
+        slot.clear();
+        slot.extend_from_slice(raw);
     }
 }
 
@@ -2438,35 +2645,21 @@ impl<'a> Decoder<'a> {
     }
 
     /// Reads a `WireString` field directly into `slot`, fusing UTF-8 validation and short-string copy
-    /// when `slot` has no existing heap capacity.
+    /// while reusing `slot`'s existing heap capacity when sufficient.
     #[inline(always)]
     pub fn read_str_into(&mut self, slot: &mut String) -> Result<()> {
         let (raw, next_pos) = read_len_slice(self.data, self.pos, 0)?;
-        if slot.capacity() == 0 {
-            if !raw.is_empty() {
-                *slot = bytes_to_owned_utf8(raw)?;
-            }
-        } else {
-            let s = validate_utf8(raw)?;
-            slot.clear();
-            slot.push_str(s);
-        }
+        assign_raw_utf8(slot, raw)?;
         self.pos = next_pos;
         Ok(())
     }
 
-    /// Reads a `WireBytes` field directly into `slot`, avoiding `memcpy` calls for short slices.
+    /// Reads a `WireBytes` field directly into `slot`, avoiding `memcpy` calls for short slices
+    /// and reusing `slot`'s existing heap capacity when sufficient.
     #[inline(always)]
     pub fn read_bytes_into(&mut self, slot: &mut Vec<u8>) -> Result<()> {
         let (raw, next_pos) = read_len_slice(self.data, self.pos, 0)?;
-        if slot.capacity() == 0 {
-            if !raw.is_empty() {
-                *slot = bytes_to_owned_vec(raw);
-            }
-        } else {
-            slot.clear();
-            slot.extend_from_slice(raw);
-        }
+        assign_raw_bytes(slot, raw);
         self.pos = next_pos;
         Ok(())
     }

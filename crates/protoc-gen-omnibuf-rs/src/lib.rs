@@ -1340,16 +1340,59 @@ fn emit_message(
         code,
         "    pub fn marshal_omnibuf(&self) -> ::std::vec::Vec<u8> {{"
     );
-    let _ = writeln!(
-        code,
-        "        let cap = <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128);"
-    );
-    let _ = writeln!(
-        code,
-        "        let mut dst = ::std::vec::Vec::with_capacity(cap);"
-    );
-    let _ = writeln!(code, "        self.marshal_omnibuf_append(&mut dst);");
-    let _ = writeln!(code, "        dst");
+    if can_raw_encode_gen(&fields, &oneofs) {
+        let _ = writeln!(
+            code,
+            "        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);"
+        );
+        let _ = writeln!(code, "        if max_sz <= 16_383 {{");
+        let _ = writeln!(
+            code,
+            "            let mut dst = ::std::vec::Vec::with_capacity(max_sz + 8);"
+        );
+        let _ = writeln!(
+            code,
+            "            // SAFETY: `max_sz <= 16_383` guarantees 2-byte container headers and `dst` has >= `max_sz + 8` writable bytes."
+        );
+        let _ = writeln!(code, "            unsafe {{");
+        let _ = writeln!(code, "                let start = dst.as_mut_ptr();");
+        let _ = writeln!(
+            code,
+            "                let end = <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, true);"
+        );
+        let _ = writeln!(
+            code,
+            "                dst.set_len(end.offset_from(start) as usize);"
+        );
+        let _ = writeln!(code, "            }}");
+        let _ = writeln!(code, "            return dst;");
+        let _ = writeln!(code, "        }}");
+        let _ = writeln!(code, "        let cap = if max_sz < usize::MAX {{");
+        let _ = writeln!(code, "            max_sz.saturating_add(32)");
+        let _ = writeln!(code, "        }} else {{");
+        let _ = writeln!(
+            code,
+            "            <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128)"
+        );
+        let _ = writeln!(code, "        }};");
+        let _ = writeln!(
+            code,
+            "        let mut dst = ::std::vec::Vec::with_capacity(cap);"
+        );
+        let _ = writeln!(code, "        self.marshal_omnibuf_append(&mut dst);");
+        let _ = writeln!(code, "        dst");
+    } else {
+        let _ = writeln!(
+            code,
+            "        let cap = <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128);"
+        );
+        let _ = writeln!(
+            code,
+            "        let mut dst = ::std::vec::Vec::with_capacity(cap);"
+        );
+        let _ = writeln!(code, "        self.marshal_omnibuf_append(&mut dst);");
+        let _ = writeln!(code, "        dst");
+    }
     let _ = writeln!(code, "    }}\n");
     let _ = writeln!(code, "    #[inline]");
     let _ = writeln!(
@@ -1456,12 +1499,47 @@ fn emit_message_trait_impl(
     if matches!(fixed_max_total, Some(sz) if sz <= 16_383) {
         let _ = writeln!(code, "    const HAS_NESTED_CONTAINERS: bool = false;\n");
     }
+    let supports_raw_encode = can_raw_encode_gen(fields, oneofs);
+    if supports_raw_encode {
+        emit_raw_encode_methods_gen(code, fields);
+    }
     let _ = writeln!(code, "    #[inline]");
     let _ = writeln!(
         code,
         "    fn encode_omnibuf_append(&self, dst: &mut ::std::vec::Vec<u8>, deterministic: bool) -> ::omnibuf::Result<()> {{"
     );
     let _ = writeln!(code, "        let _ = deterministic;");
+    if supports_raw_encode {
+        let _ = writeln!(
+            code,
+            "        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);"
+        );
+        let _ = writeln!(code, "        if max_sz <= 16_383 {{");
+        let _ = writeln!(code, "            let len = dst.len();");
+        let _ = writeln!(code, "            if dst.capacity() - len < max_sz + 8 {{");
+        let _ = writeln!(code, "                dst.reserve(max_sz + 8);");
+        let _ = writeln!(code, "            }}");
+        let _ = writeln!(
+            code,
+            "            // SAFETY: `max_sz <= 16_383` and `dst` has at least `max_sz + 8` writable bytes at `len`."
+        );
+        let _ = writeln!(code, "            unsafe {{");
+        let _ = writeln!(
+            code,
+            "                let start = dst.as_mut_ptr().add(len);"
+        );
+        let _ = writeln!(
+            code,
+            "                let end = <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, deterministic);"
+        );
+        let _ = writeln!(
+            code,
+            "                dst.set_len(len + end.offset_from(start) as usize);"
+        );
+        let _ = writeln!(code, "            }}");
+        let _ = writeln!(code, "            return ::core::result::Result::Ok(());");
+        let _ = writeln!(code, "        }}");
+    }
     emit_encode_ordered_batched(code, &ordered);
     let _ = writeln!(code, "        ::core::result::Result::Ok(())");
     let _ = writeln!(code, "    }}\n");
@@ -1493,7 +1571,6 @@ fn emit_message_trait_impl(
             code,
             "        let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;"
         );
-        let _ = writeln!(code, "        if !merge {{ self.clear_omnibuf(); }}");
         for gf in fields {
             emit_fast_decode_stmt(code, gf);
         }
@@ -2554,7 +2631,338 @@ fn scalar_decode_expr(scalar: ProtoScalar) -> &'static str {
     }
 }
 
-fn scalar_arr_read_body(s: ProtoScalar, recv: &str, fident: &str) -> String {
+fn can_raw_encode_gen(fields: &[GenField], oneofs: &[GenOneof]) -> bool {
+    if !oneofs.is_empty() || fields.is_empty() {
+        return false;
+    }
+    fields.iter().all(|gf| match &gf.kind {
+        GenFieldKind::Scalar(_)
+        | GenFieldKind::OptScalar(_)
+        | GenFieldKind::ScalarArr(_)
+        | GenFieldKind::SubMsgArr { .. } => true,
+        GenFieldKind::SubMsg { boxed, .. } => !boxed,
+        GenFieldKind::Map { .. } => false,
+    })
+}
+
+fn emit_raw_encode_methods_gen(code: &mut String, fields: &[GenField]) {
+    let mut fixed_const = 0usize;
+    let mut max_stmts = String::new();
+    for gf in fields {
+        let fnum = gf.number;
+        let fident = &gf.rust_ident;
+        match &gf.kind {
+            GenFieldKind::Scalar(s) => {
+                let tw = tag_varint_width(fnum, s.wire_type());
+                match s {
+                    ProtoScalar::Bool => fixed_const += tw,
+                    ProtoScalar::Fixed32 | ProtoScalar::Sfixed32 | ProtoScalar::Float32 => {
+                        fixed_const += tw + 4;
+                    }
+                    ProtoScalar::Fixed64 | ProtoScalar::Sfixed64 | ProtoScalar::Float64 => {
+                        fixed_const += tw + 8;
+                    }
+                    ProtoScalar::String | ProtoScalar::Bytes => {
+                        fixed_const += tw + 2;
+                        let _ = writeln!(
+                            max_stmts,
+                            "        __sz = __sz.saturating_add(self.{fident}.len());"
+                        );
+                    }
+                    _ => fixed_const += tw + 9,
+                }
+            }
+            GenFieldKind::OptScalar(s) => {
+                let tw = tag_varint_width(fnum, s.wire_type());
+                match s {
+                    ProtoScalar::Bool => fixed_const += tw,
+                    ProtoScalar::Fixed32 | ProtoScalar::Sfixed32 | ProtoScalar::Float32 => {
+                        fixed_const += tw + 4;
+                    }
+                    ProtoScalar::Fixed64 | ProtoScalar::Sfixed64 | ProtoScalar::Float64 => {
+                        fixed_const += tw + 8;
+                    }
+                    ProtoScalar::String | ProtoScalar::Bytes => {
+                        let _ = writeln!(
+                            max_stmts,
+                            "        if let ::core::option::Option::Some(ref __v) = self.{fident} {{ __sz = __sz.saturating_add({}usize).saturating_add(__v.len()); }}",
+                            tw + 2
+                        );
+                    }
+                    _ => fixed_const += tw + 9,
+                }
+            }
+            GenFieldKind::SubMsg { rust_type, .. } => {
+                let tw = tag_varint_width(fnum, WIRE_SUB_MSG);
+                let _ = writeln!(
+                    max_stmts,
+                    "        if let ::core::option::Option::Some(ref __s) = self.{fident} {{ __sz = __sz.saturating_add({}usize).saturating_add(<{rust_type} as ::omnibuf::Message>::__omnibuf_max_wire_size(__s)); }}",
+                    tw + 2
+                );
+            }
+            GenFieldKind::ScalarArr(s) => {
+                let tw = tag_varint_width(fnum, WIRE_ARRAY);
+                fixed_const += tw + 5;
+                match s {
+                    ProtoScalar::Bool => {
+                        let _ = writeln!(
+                            max_stmts,
+                            "        __sz = __sz.saturating_add(self.{fident}.len());"
+                        );
+                    }
+                    ProtoScalar::Fixed32 | ProtoScalar::Sfixed32 | ProtoScalar::Float32 => {
+                        let _ = writeln!(
+                            max_stmts,
+                            "        __sz = __sz.saturating_add(self.{fident}.len().saturating_mul(4));"
+                        );
+                    }
+                    ProtoScalar::Fixed64 | ProtoScalar::Sfixed64 | ProtoScalar::Float64 => {
+                        let _ = writeln!(
+                            max_stmts,
+                            "        __sz = __sz.saturating_add(self.{fident}.len().saturating_mul(8));"
+                        );
+                    }
+                    ProtoScalar::String | ProtoScalar::Bytes => {
+                        let _ = writeln!(
+                            max_stmts,
+                            "        for __el in &self.{fident} {{ __sz = __sz.saturating_add(2usize).saturating_add(__el.len()); }}"
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            max_stmts,
+                            "        __sz = __sz.saturating_add(self.{fident}.len().saturating_mul(9));"
+                        );
+                    }
+                }
+            }
+            GenFieldKind::SubMsgArr { rust_type, .. } => {
+                let tw = tag_varint_width(fnum, WIRE_ARRAY);
+                fixed_const += tw + 5;
+                let _ = writeln!(
+                    max_stmts,
+                    "        for __el in &self.{fident} {{ __sz = __sz.saturating_add(2usize).saturating_add(<{rust_type} as ::omnibuf::Message>::__omnibuf_max_wire_size(__el)); }}"
+                );
+            }
+            GenFieldKind::Map { .. } => unreachable!(),
+        }
+    }
+
+    let _ = writeln!(code, "    #[inline(always)]");
+    let _ = writeln!(code, "    fn __omnibuf_max_wire_size(&self) -> usize {{");
+    if max_stmts.is_empty() {
+        let _ = writeln!(code, "        {fixed_const}usize");
+    } else {
+        let _ = writeln!(code, "        let mut __sz = {fixed_const}usize;");
+        code.push_str(&max_stmts);
+        let _ = writeln!(code, "        __sz");
+    }
+    let _ = writeln!(code, "    }}\n");
+
+    let _ = writeln!(code, "    #[inline(always)]");
+    let _ = writeln!(
+        code,
+        "    unsafe fn __omnibuf_encode_raw(&self, mut ptr: *mut u8, deterministic: bool) -> *mut u8 {{"
+    );
+    let _ = writeln!(code, "        let _ = deterministic;");
+    let _ = writeln!(
+        code,
+        "        // SAFETY: Caller guarantees `__omnibuf_max_wire_size(self) <= 16_383` and `ptr` has >= `max_wire_size + 8` writable bytes."
+    );
+    let _ = writeln!(code, "        unsafe {{");
+    for gf in fields {
+        let fnum = gf.number;
+        let fident = &gf.rust_ident;
+        match &gf.kind {
+            GenFieldKind::Scalar(s) => {
+                emit_raw_ptr_scalar_write(
+                    code,
+                    "            ",
+                    fnum,
+                    *s,
+                    &format!("self.{fident}"),
+                );
+            }
+            GenFieldKind::OptScalar(s) => {
+                let _ = writeln!(
+                    code,
+                    "            if let ::core::option::Option::Some(ref v) = self.{fident} {{"
+                );
+                let expr = match s {
+                    ProtoScalar::String | ProtoScalar::Bytes => "v",
+                    _ => "*v",
+                };
+                emit_raw_ptr_scalar_write(code, "                ", fnum, *s, expr);
+                let _ = writeln!(code, "            }}");
+            }
+            GenFieldKind::SubMsg { .. } => {
+                let _ = writeln!(
+                    code,
+                    "            if let ::core::option::Option::Some(ref sub) = self.{fident} {{"
+                );
+                let _ = writeln!(
+                    code,
+                    "                ptr = ::omnibuf::codec::raw_write_sub_msg(ptr, {fnum}, sub, deterministic);"
+                );
+                let _ = writeln!(code, "            }}");
+            }
+            GenFieldKind::ScalarArr(s) => {
+                let ewt = s.wire_type();
+                match s {
+                    ProtoScalar::String => {
+                        let _ = writeln!(
+                            code,
+                            "            ptr = ::omnibuf::codec::raw_write_string_vec(ptr, {fnum}, &self.{fident});"
+                        );
+                    }
+                    ProtoScalar::Bytes => {
+                        let _ = writeln!(
+                            code,
+                            "            ptr = ::omnibuf::codec::raw_write_bytes_vec(ptr, {fnum}, &self.{fident});"
+                        );
+                    }
+                    ProtoScalar::Uint32 => {
+                        let _ = writeln!(
+                            code,
+                            "            ptr = ::omnibuf::codec::raw_write_varint_vec(ptr, {fnum}, {ewt}, &self.{fident}, |item| u64::from(*item));"
+                        );
+                    }
+                    ProtoScalar::Uint64 => {
+                        let _ = writeln!(
+                            code,
+                            "            ptr = ::omnibuf::codec::raw_write_varint_vec(ptr, {fnum}, {ewt}, &self.{fident}, |item| *item);"
+                        );
+                    }
+                    ProtoScalar::Sint32 | ProtoScalar::Enum => {
+                        let _ = writeln!(
+                            code,
+                            "            ptr = ::omnibuf::codec::raw_write_varint_vec(ptr, {fnum}, {ewt}, &self.{fident}, |item| ::omnibuf::wire::encode_zigzag(i64::from(*item)));"
+                        );
+                    }
+                    ProtoScalar::Sint64 => {
+                        let _ = writeln!(
+                            code,
+                            "            ptr = ::omnibuf::codec::raw_write_varint_vec(ptr, {fnum}, {ewt}, &self.{fident}, |item| ::omnibuf::wire::encode_zigzag(*item));"
+                        );
+                    }
+                    ProtoScalar::Bool
+                    | ProtoScalar::Fixed32
+                    | ProtoScalar::Sfixed32
+                    | ProtoScalar::Float32
+                    | ProtoScalar::Fixed64
+                    | ProtoScalar::Sfixed64
+                    | ProtoScalar::Float64 => {
+                        let _ = writeln!(
+                            code,
+                            "            ptr = ::omnibuf::codec::raw_write_le_fixed_vec(ptr, {fnum}, {ewt}, &self.{fident});"
+                        );
+                    }
+                }
+            }
+            GenFieldKind::SubMsgArr { .. } => {
+                let _ = writeln!(
+                    code,
+                    "            ptr = ::omnibuf::codec::raw_write_sub_msg_vec(ptr, {fnum}, &self.{fident}, deterministic);"
+                );
+            }
+            GenFieldKind::Map { .. } => unreachable!(),
+        }
+    }
+    let _ = writeln!(code, "        }}");
+    let _ = writeln!(code, "        ptr");
+    let _ = writeln!(code, "    }}\n");
+}
+
+fn emit_raw_ptr_scalar_write(
+    code: &mut String,
+    indent: &str,
+    fnum: u32,
+    scalar: ProtoScalar,
+    expr: &str,
+) {
+    match scalar {
+        ProtoScalar::Uint32 => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_uint(ptr, {fnum}, u64::from({expr}));"
+            );
+        }
+        ProtoScalar::Uint64 => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_uint(ptr, {fnum}, {expr});"
+            );
+        }
+        ProtoScalar::Sint32 | ProtoScalar::Enum => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_sint(ptr, {fnum}, i64::from({expr}));"
+            );
+        }
+        ProtoScalar::Sint64 => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_sint(ptr, {fnum}, {expr});"
+            );
+        }
+        ProtoScalar::Bool => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_bool(ptr, {fnum}, {expr});"
+            );
+        }
+        ProtoScalar::Fixed32 => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_fixed32(ptr, {fnum}, {expr});"
+            );
+        }
+        ProtoScalar::Fixed64 => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_fixed64(ptr, {fnum}, {expr});"
+            );
+        }
+        ProtoScalar::Sfixed32 => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_sfixed32(ptr, {fnum}, {expr});"
+            );
+        }
+        ProtoScalar::Sfixed64 => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_sfixed64(ptr, {fnum}, {expr});"
+            );
+        }
+        ProtoScalar::Float32 => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_float32(ptr, {fnum}, {expr});"
+            );
+        }
+        ProtoScalar::Float64 => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_float64(ptr, {fnum}, {expr});"
+            );
+        }
+        ProtoScalar::String => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_string(ptr, {fnum}, {expr}.as_str());"
+            );
+        }
+        ProtoScalar::Bytes => {
+            let _ = writeln!(
+                code,
+                "{indent}ptr = ::omnibuf::codec::raw_write_bytes(ptr, {fnum}, {expr}.as_slice());"
+            );
+        }
+    }
+}
+
+fn scalar_arr_read_body(s: ProtoScalar, recv: &str, fident: &str, reset_expr: &str) -> String {
     let specialized = match s {
         ProtoScalar::Uint32 => Some("read_uint32_vec_field"),
         ProtoScalar::Uint64 => Some("read_uint64_vec_field"),
@@ -2571,19 +2979,21 @@ fn scalar_arr_read_body(s: ProtoScalar, recv: &str, fident: &str) -> String {
     };
     if let Some(fn_name) = specialized {
         format!(
-            "let pos = dec.position(); let next_pos = ::omnibuf::codec::{fn_name}(&mut {recv}.{fident}, dec.data(), pos, depth, false)?; dec.set_position(next_pos);"
+            "let pos = dec.position(); let next_pos = ::omnibuf::codec::{fn_name}(&mut {recv}.{fident}, dec.data(), pos, depth, {reset_expr})?; dec.set_position(next_pos);"
         )
     } else {
         let ewt = s.wire_type();
         let rs_arg = scalar_elem_read_arg(s);
         format!(
-            "let pos = dec.position(); let next_pos = ::omnibuf::codec::read_scalar_vec_field(&mut {recv}.{fident}, dec.data(), pos, depth, {ewt}, false, {rs_arg})?; dec.set_position(next_pos);"
+            "let pos = dec.position(); let next_pos = ::omnibuf::codec::read_scalar_vec_field(&mut {recv}.{fident}, dec.data(), pos, depth, {ewt}, {reset_expr}, {rs_arg})?; dec.set_position(next_pos);"
         )
     }
 }
 
-fn decode_field_body(gf: &GenField, recv: &str) -> (u8, String) {
+fn decode_field_body(gf: &GenField, recv: &str, fast_path: bool) -> (u8, String) {
     let fident = &gf.rust_ident;
+    let reset_expr = if fast_path { "!merge" } else { "false" };
+    let sub_merge_expr = if fast_path { "merge" } else { "true" };
     match &gf.kind {
         GenFieldKind::Scalar(ProtoScalar::String) => (
             ProtoScalar::String.wire_type(),
@@ -2613,15 +3023,18 @@ fn decode_field_body(gf: &GenField, recv: &str) -> (u8, String) {
             (
                 WIRE_SUB_MSG,
                 format!(
-                    "let pos = dec.position(); let next_pos = ::omnibuf::codec::{fn_name}(&mut {recv}.{fident}, dec.data(), pos, depth, true)?; dec.set_position(next_pos);"
+                    "let pos = dec.position(); let next_pos = ::omnibuf::codec::{fn_name}(&mut {recv}.{fident}, dec.data(), pos, depth, {sub_merge_expr})?; dec.set_position(next_pos);"
                 ),
             )
         }
-        GenFieldKind::ScalarArr(s) => (WIRE_ARRAY, scalar_arr_read_body(*s, recv, fident)),
+        GenFieldKind::ScalarArr(s) => (
+            WIRE_ARRAY,
+            scalar_arr_read_body(*s, recv, fident, reset_expr),
+        ),
         GenFieldKind::SubMsgArr { .. } => (
             WIRE_ARRAY,
             format!(
-                "let pos = dec.position(); let next_pos = ::omnibuf::codec::read_sub_msg_vec_field(&mut {recv}.{fident}, dec.data(), pos, depth, false)?; dec.set_position(next_pos);"
+                "let pos = dec.position(); let next_pos = ::omnibuf::codec::read_sub_msg_vec_field(&mut {recv}.{fident}, dec.data(), pos, depth, {reset_expr})?; dec.set_position(next_pos);"
             ),
         ),
         GenFieldKind::Map { key, val } => {
@@ -2642,9 +3055,49 @@ fn decode_field_body(gf: &GenField, recv: &str) -> (u8, String) {
             (
                 WIRE_MAP,
                 format!(
-                    "let pos = dec.position(); let next_pos = ::omnibuf::codec::read_hash_map_field(&mut {recv}.{fident}, ::omnibuf::codec::MapReadCtx {{ data: dec.data(), pos, depth, wire_types: ::omnibuf::codec::MapWireTypes::new({kwt}, {vwt}), reset: false }}, {rk_arg}, {rv})?; dec.set_position(next_pos);"
+                    "let pos = dec.position(); let next_pos = ::omnibuf::codec::read_hash_map_field(&mut {recv}.{fident}, ::omnibuf::codec::MapReadCtx {{ data: dec.data(), pos, depth, wire_types: ::omnibuf::codec::MapWireTypes::new({kwt}, {vwt}), reset: {reset_expr} }}, {rk_arg}, {rv})?; dec.set_position(next_pos);"
                 ),
             )
+        }
+    }
+}
+
+fn else_clear_clause_for_field(gf: &GenField) -> String {
+    let fident = &gf.rust_ident;
+    match &gf.kind {
+        GenFieldKind::Scalar(ProtoScalar::String | ProtoScalar::Bytes) => {
+            format!("else if !merge {{ self.{fident}.clear(); }}")
+        }
+        GenFieldKind::ScalarArr(_) | GenFieldKind::SubMsgArr { .. } | GenFieldKind::Map { .. } => {
+            format!("else if !merge && !self.{fident}.is_empty() {{ self.{fident}.clear(); }}")
+        }
+        GenFieldKind::OptScalar(_) | GenFieldKind::SubMsg { .. } => {
+            format!(
+                "else if !merge && self.{fident}.is_some() {{ self.{fident} = ::core::option::Option::None; }}"
+            )
+        }
+        GenFieldKind::Scalar(_) => {
+            format!("else if !merge {{ self.{fident} = ::core::default::Default::default(); }}")
+        }
+    }
+}
+
+fn standalone_clear_if_not_merge(gf: &GenField) -> String {
+    let fident = &gf.rust_ident;
+    match &gf.kind {
+        GenFieldKind::Scalar(ProtoScalar::String | ProtoScalar::Bytes) => {
+            format!("if !merge {{ self.{fident}.clear(); }}")
+        }
+        GenFieldKind::ScalarArr(_) | GenFieldKind::SubMsgArr { .. } | GenFieldKind::Map { .. } => {
+            format!("if !merge && !self.{fident}.is_empty() {{ self.{fident}.clear(); }}")
+        }
+        GenFieldKind::OptScalar(_) | GenFieldKind::SubMsg { .. } => {
+            format!(
+                "if !merge && self.{fident}.is_some() {{ self.{fident} = ::core::option::Option::None; }}"
+            )
+        }
+        GenFieldKind::Scalar(_) => {
+            format!("if !merge {{ self.{fident} = ::core::default::Default::default(); }}")
         }
     }
 }
@@ -2652,6 +3105,8 @@ fn decode_field_body(gf: &GenField, recv: &str) -> (u8, String) {
 fn emit_fast_decode_stmt(code: &mut String, gf: &GenField) {
     let fnum = gf.number;
     let fident = &gf.rust_ident;
+    let else_clear = else_clear_clause_for_field(gf);
+    let standalone_clear = standalone_clear_if_not_merge(gf);
     match &gf.kind {
         GenFieldKind::Scalar(ProtoScalar::Bool) => {
             let tf = (u64::from(fnum) << 4) | u64::from(WIRE_BOOL_FALSE);
@@ -2661,15 +3116,17 @@ fn emit_fast_decode_stmt(code: &mut String, gf: &GenField) {
                 let bt = ((tt as u8) << 1) | 1;
                 let _ = writeln!(
                     code,
-                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1({bf}, {bt}) {{ self.{fident} = __b; }}"
+                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1({bf}, {bt}) {{ self.{fident} = __b; }} {else_clear}"
                 );
             } else if tt <= 16_383 {
                 let uf = ((tf as u16) << 2) | 2;
                 let ut = ((tt as u16) << 2) | 2;
                 let _ = writeln!(
                     code,
-                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2({uf}, {ut}) {{ self.{fident} = __b; }}"
+                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2({uf}, {ut}) {{ self.{fident} = __b; }} {else_clear}"
                 );
+            } else {
+                let _ = writeln!(code, "        {standalone_clear}");
             }
         }
         GenFieldKind::OptScalar(ProtoScalar::Bool) => {
@@ -2680,26 +3137,36 @@ fn emit_fast_decode_stmt(code: &mut String, gf: &GenField) {
                 let bt = ((tt as u8) << 1) | 1;
                 let _ = writeln!(
                     code,
-                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1({bf}, {bt}) {{ self.{fident} = ::core::option::Option::Some(__b); }}"
+                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1({bf}, {bt}) {{ self.{fident} = ::core::option::Option::Some(__b); }} {else_clear}"
                 );
             } else if tt <= 16_383 {
                 let uf = ((tf as u16) << 2) | 2;
                 let ut = ((tt as u16) << 2) | 2;
                 let _ = writeln!(
                     code,
-                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2({uf}, {ut}) {{ self.{fident} = ::core::option::Option::Some(__b); }}"
+                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2({uf}, {ut}) {{ self.{fident} = ::core::option::Option::Some(__b); }} {else_clear}"
                 );
+            } else {
+                let _ = writeln!(code, "        {standalone_clear}");
             }
         }
         _ => {
-            let (wt, body) = decode_field_body(gf, "self");
+            let (wt, body) = decode_field_body(gf, "self", true);
             let tag = (u64::from(fnum) << 4) | u64::from(wt);
             if tag <= 127 {
                 let b = ((tag as u8) << 1) | 1;
-                let _ = writeln!(code, "        if dec.consume_tag1({b}) {{ {body} }}");
+                let _ = writeln!(
+                    code,
+                    "        if dec.consume_tag1({b}) {{ {body} }} {else_clear}"
+                );
             } else if tag <= 16_383 {
                 let u = ((tag as u16) << 2) | 2;
-                let _ = writeln!(code, "        if dec.consume_tag2({u}) {{ {body} }}");
+                let _ = writeln!(
+                    code,
+                    "        if dec.consume_tag2({u}) {{ {body} }} {else_clear}"
+                );
+            } else {
+                let _ = writeln!(code, "        {standalone_clear}");
             }
         }
     }
@@ -2734,7 +3201,7 @@ fn emit_raw_tag_decode_arm(code: &mut String, gf: &GenField, recv: &str) {
             );
         }
         _ => {
-            let (wt, body) = decode_field_body(gf, recv);
+            let (wt, body) = decode_field_body(gf, recv, false);
             let raw_tag = (u64::from(fnum) << 4) | u64::from(wt);
             let _ = writeln!(code, "                    {raw_tag} => {{ {body} }}");
         }
@@ -2800,7 +3267,7 @@ fn emit_decode_arm(code: &mut String, gf: &GenField) {
             );
         }
         GenFieldKind::ScalarArr(s) => {
-            let body = scalar_arr_read_body(*s, "self", fident);
+            let body = scalar_arr_read_body(*s, "self", fident, "false");
             let _ = writeln!(
                 code,
                 "                {fnum} if wt == {WIRE_ARRAY} => {{ {body} }}"
@@ -3169,7 +3636,11 @@ fn emit_borrowed_view(
         code,
         "impl<'a> ::omnibuf::DecodeBorrowed<'a> for {borrowed_name}<'a> {{"
     );
-    let _ = writeln!(code, "    #[inline]");
+    if oneofs.is_empty() && !fields.is_empty() && fields.len() <= 8 {
+        let _ = writeln!(code, "    #[inline(always)]");
+    } else {
+        let _ = writeln!(code, "    #[inline]");
+    }
     let _ = writeln!(
         code,
         "    fn decode_omnibuf_borrowed_at_depth(&mut self, data: &'a [u8], depth: usize, merge: bool) -> ::omnibuf::Result<()> {{"
@@ -3187,6 +3658,49 @@ fn emit_borrowed_view(
         let _ = writeln!(code, "            dec.skip_unknown(fnum, wt)?;");
         let _ = writeln!(code, "        }}");
         let _ = writeln!(code, "        ::core::result::Result::Ok(())");
+    } else if oneofs.is_empty() && fields.len() <= 24 {
+        let _ = writeln!(
+            code,
+            "        let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;"
+        );
+        for gf in fields {
+            emit_fast_borrowed_decode_stmt(code, gf);
+        }
+        let _ = writeln!(code, "        if dec.is_empty() {{");
+        let _ = writeln!(code, "            return ::core::result::Result::Ok(());");
+        let _ = writeln!(code, "        }}");
+        let _ = writeln!(code, "        #[cold]");
+        let _ = writeln!(code, "        #[inline(never)]");
+        let _ = writeln!(
+            code,
+            "        fn decode_slow<'a>(this: &mut {borrowed_name}<'a>, data: &'a [u8], pos: usize, depth: usize) -> ::omnibuf::Result<()> {{"
+        );
+        let _ = writeln!(code, "            let _ = depth;");
+        let _ = writeln!(
+            code,
+            "            let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;"
+        );
+        let _ = writeln!(code, "            dec.set_position(pos);");
+        let _ = writeln!(
+            code,
+            "            while let ::core::option::Option::Some(raw_tag) = dec.next_raw_tag()? {{"
+        );
+        let _ = writeln!(code, "                match raw_tag {{");
+        for gf in fields {
+            emit_raw_tag_borrowed_decode_arm(code, gf, "this");
+        }
+        let _ = writeln!(
+            code,
+            "                    _ => dec.skip_unknown((raw_tag >> 4) as u32, (raw_tag & 0x0F) as u8)?,"
+        );
+        let _ = writeln!(code, "                }}");
+        let _ = writeln!(code, "            }}");
+        let _ = writeln!(code, "            ::core::result::Result::Ok(())");
+        let _ = writeln!(code, "        }}");
+        let _ = writeln!(
+            code,
+            "        decode_slow(self, dec.data(), dec.position(), depth)"
+        );
     } else {
         let _ = writeln!(
             code,
@@ -3268,6 +3782,255 @@ fn emit_borrowed_view(
     let _ = writeln!(code, "}}\n");
 }
 
+fn else_clear_borrowed_clause_for_field(gf: &GenField) -> String {
+    let fident = &gf.rust_ident;
+    match &gf.kind {
+        GenFieldKind::Scalar(ProtoScalar::String) => {
+            format!("else if !merge {{ self.{fident} = \"\"; }}")
+        }
+        GenFieldKind::Scalar(ProtoScalar::Bytes) => {
+            format!("else if !merge {{ self.{fident} = &[]; }}")
+        }
+        GenFieldKind::ScalarArr(_) | GenFieldKind::SubMsgArr { .. } | GenFieldKind::Map { .. } => {
+            format!("else if !merge && !self.{fident}.is_empty() {{ self.{fident}.clear(); }}")
+        }
+        GenFieldKind::OptScalar(_) | GenFieldKind::SubMsg { .. } => {
+            format!(
+                "else if !merge && self.{fident}.is_some() {{ self.{fident} = ::core::option::Option::None; }}"
+            )
+        }
+        GenFieldKind::Scalar(_) => {
+            format!("else if !merge {{ self.{fident} = ::core::default::Default::default(); }}")
+        }
+    }
+}
+
+fn standalone_clear_borrowed_if_not_merge(gf: &GenField) -> String {
+    let fident = &gf.rust_ident;
+    match &gf.kind {
+        GenFieldKind::Scalar(ProtoScalar::String) => {
+            format!("if !merge {{ self.{fident} = \"\"; }}")
+        }
+        GenFieldKind::Scalar(ProtoScalar::Bytes) => {
+            format!("if !merge {{ self.{fident} = &[]; }}")
+        }
+        GenFieldKind::ScalarArr(_) | GenFieldKind::SubMsgArr { .. } | GenFieldKind::Map { .. } => {
+            format!("if !merge && !self.{fident}.is_empty() {{ self.{fident}.clear(); }}")
+        }
+        GenFieldKind::OptScalar(_) | GenFieldKind::SubMsg { .. } => {
+            format!(
+                "if !merge && self.{fident}.is_some() {{ self.{fident} = ::core::option::Option::None; }}"
+            )
+        }
+        GenFieldKind::Scalar(_) => {
+            format!("if !merge {{ self.{fident} = ::core::default::Default::default(); }}")
+        }
+    }
+}
+
+fn borrowed_scalar_arr_read_body(
+    s: ProtoScalar,
+    recv: &str,
+    fident: &str,
+    reset_expr: &str,
+) -> String {
+    let specialized = match s {
+        ProtoScalar::String => Some("read_str_borrowed_vec_field"),
+        ProtoScalar::Bytes => Some("read_bytes_borrowed_vec_field"),
+        ProtoScalar::Uint32 => Some("read_uint32_vec_field"),
+        ProtoScalar::Uint64 => Some("read_uint64_vec_field"),
+        ProtoScalar::Float64 => Some("read_float64_vec_field"),
+        ProtoScalar::Float32 => Some("read_float32_vec_field"),
+        ProtoScalar::Fixed64 => Some("read_fixed64_vec_field"),
+        ProtoScalar::Sfixed64 => Some("read_sfixed64_vec_field"),
+        ProtoScalar::Fixed32 => Some("read_fixed32_vec_field"),
+        ProtoScalar::Sfixed32 => Some("read_sfixed32_vec_field"),
+        ProtoScalar::Bool => Some("read_bool_vec_field"),
+        ProtoScalar::Sint32 | ProtoScalar::Sint64 | ProtoScalar::Enum => None,
+    };
+    if let Some(fn_name) = specialized {
+        format!(
+            "let pos = dec.position(); let next_pos = ::omnibuf::codec::{fn_name}(&mut {recv}.{fident}, dec.data(), pos, depth, {reset_expr})?; dec.set_position(next_pos);"
+        )
+    } else {
+        let ewt = s.wire_type();
+        let rs_arg = borrowed_scalar_elem_read_arg(s);
+        format!(
+            "let pos = dec.position(); let next_pos = ::omnibuf::codec::read_scalar_vec_borrowed_field(&mut {recv}.{fident}, dec.data(), pos, depth, {ewt}, {reset_expr}, {rs_arg})?; dec.set_position(next_pos);"
+        )
+    }
+}
+
+fn borrowed_decode_field_body(gf: &GenField, recv: &str, fast_path: bool) -> (u8, String) {
+    let fident = &gf.rust_ident;
+    let reset_expr = if fast_path { "!merge" } else { "false" };
+    let sub_merge_expr = if fast_path { "merge" } else { "true" };
+    match &gf.kind {
+        GenFieldKind::Scalar(s) => (
+            s.wire_type(),
+            format!("{recv}.{fident} = {};", borrowed_scalar_decode_expr(*s)),
+        ),
+        GenFieldKind::OptScalar(s) => (
+            s.wire_type(),
+            format!(
+                "{recv}.{fident} = ::core::option::Option::Some({});",
+                borrowed_scalar_decode_expr(*s)
+            ),
+        ),
+        GenFieldKind::SubMsg { boxed, .. } => {
+            let fn_name = if *boxed {
+                "read_opt_box_sub_msg_borrowed_field"
+            } else {
+                "read_opt_sub_msg_borrowed_field"
+            };
+            (
+                WIRE_SUB_MSG,
+                format!(
+                    "let pos = dec.position(); let next_pos = ::omnibuf::codec::{fn_name}(&mut {recv}.{fident}, dec.data(), pos, depth, {sub_merge_expr})?; dec.set_position(next_pos);"
+                ),
+            )
+        }
+        GenFieldKind::ScalarArr(s) => (
+            WIRE_ARRAY,
+            borrowed_scalar_arr_read_body(*s, recv, fident, reset_expr),
+        ),
+        GenFieldKind::SubMsgArr { .. } => (
+            WIRE_ARRAY,
+            format!(
+                "let pos = dec.position(); let next_pos = ::omnibuf::codec::read_sub_msg_borrowed_vec_field(&mut {recv}.{fident}, dec.data(), pos, depth, {reset_expr})?; dec.set_position(next_pos);"
+            ),
+        ),
+        GenFieldKind::Map { key, val } => {
+            let kwt = key.wire_type();
+            let rk_arg = borrowed_scalar_elem_read_arg(*key);
+            let (vwt, rv) = match val {
+                MapValKind::Scalar(vs) => (
+                    vs.wire_type(),
+                    format!("|b, p, _d| {}", borrowed_scalar_elem_read_snippet(*vs)),
+                ),
+                MapValKind::SubMsg { borrowed_type, .. } => (
+                    WIRE_SUB_MSG,
+                    format!(
+                        "|b, p, d| {{ let (sb, np) = ::omnibuf::wire::read_container_slice(b, p, 0)?; let mut sub = {borrowed_type}::default(); <{borrowed_type}<'a> as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed_at_depth(&mut sub, sb, d + 1, true)?; ::core::result::Result::Ok((sub, np)) }}"
+                    ),
+                ),
+            };
+            (
+                WIRE_MAP,
+                format!(
+                    "let pos = dec.position(); let next_pos = ::omnibuf::codec::read_hash_map_borrowed_field(&mut {recv}.{fident}, ::omnibuf::codec::MapReadCtx {{ data: dec.data(), pos, depth, wire_types: ::omnibuf::codec::MapWireTypes::new({kwt}, {vwt}), reset: {reset_expr} }}, {rk_arg}, {rv})?; dec.set_position(next_pos);"
+                ),
+            )
+        }
+    }
+}
+
+fn emit_fast_borrowed_decode_stmt(code: &mut String, gf: &GenField) {
+    let fnum = gf.number;
+    let fident = &gf.rust_ident;
+    let else_clear = else_clear_borrowed_clause_for_field(gf);
+    let standalone_clear = standalone_clear_borrowed_if_not_merge(gf);
+    match &gf.kind {
+        GenFieldKind::Scalar(ProtoScalar::Bool) => {
+            let tf = (u64::from(fnum) << 4) | u64::from(WIRE_BOOL_FALSE);
+            let tt = (u64::from(fnum) << 4) | 3u64;
+            if tt <= 127 {
+                let bf = ((tf as u8) << 1) | 1;
+                let bt = ((tt as u8) << 1) | 1;
+                let _ = writeln!(
+                    code,
+                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1({bf}, {bt}) {{ self.{fident} = __b; }} {else_clear}"
+                );
+            } else if tt <= 16_383 {
+                let uf = ((tf as u16) << 2) | 2;
+                let ut = ((tt as u16) << 2) | 2;
+                let _ = writeln!(
+                    code,
+                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2({uf}, {ut}) {{ self.{fident} = __b; }} {else_clear}"
+                );
+            } else {
+                let _ = writeln!(code, "        {standalone_clear}");
+            }
+        }
+        GenFieldKind::OptScalar(ProtoScalar::Bool) => {
+            let tf = (u64::from(fnum) << 4) | u64::from(WIRE_BOOL_FALSE);
+            let tt = (u64::from(fnum) << 4) | 3u64;
+            if tt <= 127 {
+                let bf = ((tf as u8) << 1) | 1;
+                let bt = ((tt as u8) << 1) | 1;
+                let _ = writeln!(
+                    code,
+                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1({bf}, {bt}) {{ self.{fident} = ::core::option::Option::Some(__b); }} {else_clear}"
+                );
+            } else if tt <= 16_383 {
+                let uf = ((tf as u16) << 2) | 2;
+                let ut = ((tt as u16) << 2) | 2;
+                let _ = writeln!(
+                    code,
+                    "        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2({uf}, {ut}) {{ self.{fident} = ::core::option::Option::Some(__b); }} {else_clear}"
+                );
+            } else {
+                let _ = writeln!(code, "        {standalone_clear}");
+            }
+        }
+        _ => {
+            let (wt, body) = borrowed_decode_field_body(gf, "self", true);
+            let tag = (u64::from(fnum) << 4) | u64::from(wt);
+            if tag <= 127 {
+                let b = ((tag as u8) << 1) | 1;
+                let _ = writeln!(
+                    code,
+                    "        if dec.consume_tag1({b}) {{ {body} }} {else_clear}"
+                );
+            } else if tag <= 16_383 {
+                let u = ((tag as u16) << 2) | 2;
+                let _ = writeln!(
+                    code,
+                    "        if dec.consume_tag2({u}) {{ {body} }} {else_clear}"
+                );
+            } else {
+                let _ = writeln!(code, "        {standalone_clear}");
+            }
+        }
+    }
+}
+
+fn emit_raw_tag_borrowed_decode_arm(code: &mut String, gf: &GenField, recv: &str) {
+    let fnum = gf.number;
+    let fident = &gf.rust_ident;
+    match &gf.kind {
+        GenFieldKind::Scalar(ProtoScalar::Bool) => {
+            let tf = (u64::from(fnum) << 4) | u64::from(WIRE_BOOL_FALSE);
+            let tt = (u64::from(fnum) << 4) | 3u64;
+            let _ = writeln!(
+                code,
+                "                    {tf} => {{ {recv}.{fident} = false; }}"
+            );
+            let _ = writeln!(
+                code,
+                "                    {tt} => {{ {recv}.{fident} = true; }}"
+            );
+        }
+        GenFieldKind::OptScalar(ProtoScalar::Bool) => {
+            let tf = (u64::from(fnum) << 4) | u64::from(WIRE_BOOL_FALSE);
+            let tt = (u64::from(fnum) << 4) | 3u64;
+            let _ = writeln!(
+                code,
+                "                    {tf} => {{ {recv}.{fident} = ::core::option::Option::Some(false); }}"
+            );
+            let _ = writeln!(
+                code,
+                "                    {tt} => {{ {recv}.{fident} = ::core::option::Option::Some(true); }}"
+            );
+        }
+        _ => {
+            let (wt, body) = borrowed_decode_field_body(gf, recv, false);
+            let raw_tag = (u64::from(fnum) << 4) | u64::from(wt);
+            let _ = writeln!(code, "                    {raw_tag} => {{ {body} }}");
+        }
+    }
+}
+
 fn emit_borrowed_decode_arm(code: &mut String, gf: &GenField) {
     let fnum = gf.number;
     let fident = &gf.rust_ident;
@@ -3313,11 +4076,10 @@ fn emit_borrowed_decode_arm(code: &mut String, gf: &GenField) {
             );
         }
         GenFieldKind::ScalarArr(s) => {
-            let ewt = s.wire_type();
-            let rs_arg = borrowed_scalar_elem_read_arg(*s);
+            let body = borrowed_scalar_arr_read_body(*s, "self", fident, "false");
             let _ = writeln!(
                 code,
-                "                {fnum} if wt == {WIRE_ARRAY} => {{ let pos = dec.position(); let next_pos = ::omnibuf::codec::read_scalar_vec_borrowed_field(&mut self.{fident}, dec.data(), pos, depth, {ewt}, false, {rs_arg})?; dec.set_position(next_pos); }}"
+                "                {fnum} if wt == {WIRE_ARRAY} => {{ {body} }}"
             );
         }
         GenFieldKind::SubMsgArr { .. } => {

@@ -37,6 +37,25 @@ pub(crate) fn is_ascii_simd(b: &[u8]) -> bool {
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
+        use core::arch::aarch64::{vld1q_u8, vmaxvq_u8, vorrq_u8};
+        if n <= 32 {
+            // SAFETY: `17 <= n <= 32`, so `0..16` and `(n-16)..n` are in bounds.
+            return unsafe {
+                let v0 = vld1q_u8(ptr);
+                let v1 = vld1q_u8(ptr.add(n - 16));
+                vmaxvq_u8(vorrq_u8(v0, v1)) < 0x80
+            };
+        }
+        if n <= 64 {
+            // SAFETY: `33 <= n <= 64`, so all four 16-byte loads are in bounds.
+            return unsafe {
+                let v0 = vld1q_u8(ptr);
+                let v1 = vld1q_u8(ptr.add(16));
+                let v2 = vld1q_u8(ptr.add(n - 32));
+                let v3 = vld1q_u8(ptr.add(n - 16));
+                vmaxvq_u8(vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3))) < 0x80
+            };
+        }
         is_ascii_neon(b)
     }
 

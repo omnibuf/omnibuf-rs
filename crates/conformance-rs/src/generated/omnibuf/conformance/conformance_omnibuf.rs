@@ -40,7 +40,22 @@ pub struct ConformanceRequest {
 impl ConformanceRequest {
     #[inline]
     pub fn marshal_omnibuf(&self) -> ::std::vec::Vec<u8> {
-        let cap = <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128);
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let mut dst = ::std::vec::Vec::with_capacity(max_sz + 8);
+            // SAFETY: `max_sz <= 16_383` guarantees 2-byte container headers and `dst` has >= `max_sz + 8` writable bytes.
+            unsafe {
+                let start = dst.as_mut_ptr();
+                let end = <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, true);
+                dst.set_len(end.offset_from(start) as usize);
+            }
+            return dst;
+        }
+        let cap = if max_sz < usize::MAX {
+            max_sz.saturating_add(32)
+        } else {
+            <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128)
+        };
         let mut dst = ::std::vec::Vec::with_capacity(cap);
         self.marshal_omnibuf_append(&mut dst);
         dst
@@ -55,9 +70,82 @@ impl ConformanceRequest {
     pub fn unmarshal_omnibuf(&mut self, data: &[u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::Message>::decode_omnibuf(self, data)
     }
+
+    #[inline]
+    pub fn get_test_name(&self) -> &str {
+        self.test_name.as_str()
+    }
+
+    #[inline]
+    pub fn get_message_type(&self) -> &str {
+        self.message_type.as_str()
+    }
+
+    #[inline]
+    pub fn get_tier(&self) -> i32 {
+        self.tier
+    }
+
+    #[inline]
+    pub fn get_requested_output_format(&self) -> i32 {
+        self.requested_output_format
+    }
+
+    #[inline]
+    pub fn get_omnibuf_payload(&self) -> &[u8] {
+        self.omnibuf_payload.as_slice()
+    }
+
+    #[inline]
+    pub fn get_json_payload(&self) -> &str {
+        self.json_payload.as_str()
+    }
+
+    #[inline]
+    pub fn get_self_describing(&self) -> bool {
+        self.self_describing
+    }
+
+    #[inline]
+    pub fn get_test_opaque_splice(&self) -> bool {
+        self.test_opaque_splice
+    }
+
+    #[inline]
+    pub fn get_test_opaque_splice_shrink(&self) -> bool {
+        self.test_opaque_splice_shrink
+    }
 }
 
 impl ::omnibuf::Message for ConformanceRequest {
+    #[inline(always)]
+    fn __omnibuf_max_wire_size(&self) -> usize {
+        let mut __sz = 37usize;
+        __sz = __sz.saturating_add(self.test_name.len());
+        __sz = __sz.saturating_add(self.message_type.len());
+        __sz = __sz.saturating_add(self.omnibuf_payload.len());
+        __sz = __sz.saturating_add(self.json_payload.len());
+        __sz
+    }
+
+    #[inline(always)]
+    unsafe fn __omnibuf_encode_raw(&self, mut ptr: *mut u8, deterministic: bool) -> *mut u8 {
+        let _ = deterministic;
+        // SAFETY: Caller guarantees `__omnibuf_max_wire_size(self) <= 16_383` and `ptr` has >= `max_wire_size + 8` writable bytes.
+        unsafe {
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 1, self.test_name.as_str());
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 2, self.message_type.as_str());
+            ptr = ::omnibuf::codec::raw_write_sint(ptr, 3, i64::from(self.tier));
+            ptr = ::omnibuf::codec::raw_write_sint(ptr, 4, i64::from(self.requested_output_format));
+            ptr = ::omnibuf::codec::raw_write_bytes(ptr, 5, self.omnibuf_payload.as_slice());
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 6, self.json_payload.as_str());
+            ptr = ::omnibuf::codec::raw_write_bool(ptr, 7, self.self_describing);
+            ptr = ::omnibuf::codec::raw_write_bool(ptr, 8, self.test_opaque_splice);
+            ptr = ::omnibuf::codec::raw_write_bool(ptr, 9, self.test_opaque_splice_shrink);
+        }
+        ptr
+    }
+
     #[inline]
     fn encode_omnibuf_append(
         &self,
@@ -65,6 +153,21 @@ impl ::omnibuf::Message for ConformanceRequest {
         deterministic: bool,
     ) -> ::omnibuf::Result<()> {
         let _ = deterministic;
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let len = dst.len();
+            if dst.capacity() - len < max_sz + 8 {
+                dst.reserve(max_sz + 8);
+            }
+            // SAFETY: `max_sz <= 16_383` and `dst` has at least `max_sz + 8` writable bytes at `len`.
+            unsafe {
+                let start = dst.as_mut_ptr().add(len);
+                let end =
+                    <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, deterministic);
+                dst.set_len(len + end.offset_from(start) as usize);
+            }
+            return ::core::result::Result::Ok(());
+        }
         {
             let __max = (65usize)
                 .checked_add(self.test_name.len())
@@ -98,35 +201,50 @@ impl ::omnibuf::Message for ConformanceRequest {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf();
-        }
         if dec.consume_tag1(53) {
             dec.read_str_into(&mut self.test_name)?;
+        } else if !merge {
+            self.test_name.clear();
         }
         if dec.consume_tag1(85) {
             dec.read_str_into(&mut self.message_type)?;
+        } else if !merge {
+            self.message_type.clear();
         }
         if dec.consume_tag1(99) {
             self.tier = dec.read_sint()? as i32;
+        } else if !merge {
+            self.tier = ::core::default::Default::default();
         }
         if dec.consume_tag1(131) {
             self.requested_output_format = dec.read_sint()? as i32;
+        } else if !merge {
+            self.requested_output_format = ::core::default::Default::default();
         }
         if dec.consume_tag1(183) {
             dec.read_bytes_into(&mut self.omnibuf_payload)?;
+        } else if !merge {
+            self.omnibuf_payload.clear();
         }
         if dec.consume_tag1(213) {
             dec.read_str_into(&mut self.json_payload)?;
+        } else if !merge {
+            self.json_payload.clear();
         }
         if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(229, 231) {
             self.self_describing = __b;
+        } else if !merge {
+            self.self_describing = ::core::default::Default::default();
         }
         if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2(522, 526) {
             self.test_opaque_splice = __b;
+        } else if !merge {
+            self.test_opaque_splice = ::core::default::Default::default();
         }
         if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2(586, 590) {
             self.test_opaque_splice_shrink = __b;
+        } else if !merge {
+            self.test_opaque_splice_shrink = ::core::default::Default::default();
         }
         if dec.is_empty() {
             return ::core::result::Result::Ok(());
@@ -284,6 +402,51 @@ impl<'a> ConformanceRequestBorrowed<'a> {
     pub fn unmarshal_omnibuf(&mut self, data: &'a [u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)
     }
+
+    #[inline]
+    pub fn get_test_name(&self) -> &'a str {
+        self.test_name
+    }
+
+    #[inline]
+    pub fn get_message_type(&self) -> &'a str {
+        self.message_type
+    }
+
+    #[inline]
+    pub fn get_tier(&self) -> i32 {
+        self.tier
+    }
+
+    #[inline]
+    pub fn get_requested_output_format(&self) -> i32 {
+        self.requested_output_format
+    }
+
+    #[inline]
+    pub fn get_omnibuf_payload(&self) -> &'a [u8] {
+        self.omnibuf_payload
+    }
+
+    #[inline]
+    pub fn get_json_payload(&self) -> &'a str {
+        self.json_payload
+    }
+
+    #[inline]
+    pub fn get_self_describing(&self) -> bool {
+        self.self_describing
+    }
+
+    #[inline]
+    pub fn get_test_opaque_splice(&self) -> bool {
+        self.test_opaque_splice
+    }
+
+    #[inline]
+    pub fn get_test_opaque_splice_shrink(&self) -> bool {
+        self.test_opaque_splice_shrink
+    }
 }
 
 impl<'a> ::omnibuf::DecodeBorrowed<'a> for ConformanceRequestBorrowed<'a> {
@@ -295,48 +458,109 @@ impl<'a> ::omnibuf::DecodeBorrowed<'a> for ConformanceRequestBorrowed<'a> {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf_borrowed();
+        if dec.consume_tag1(53) {
+            self.test_name = dec.read_str()?;
+        } else if !merge {
+            self.test_name = "";
         }
-        while let ::core::option::Option::Some((fnum, wt)) = dec.next_tag()? {
-            match fnum {
-                1 if wt == 10 => {
-                    self.test_name = dec.read_str()?;
+        if dec.consume_tag1(85) {
+            self.message_type = dec.read_str()?;
+        } else if !merge {
+            self.message_type = "";
+        }
+        if dec.consume_tag1(99) {
+            self.tier = dec.read_sint()? as i32;
+        } else if !merge {
+            self.tier = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(131) {
+            self.requested_output_format = dec.read_sint()? as i32;
+        } else if !merge {
+            self.requested_output_format = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(183) {
+            self.omnibuf_payload = dec.read_bytes()?;
+        } else if !merge {
+            self.omnibuf_payload = &[];
+        }
+        if dec.consume_tag1(213) {
+            self.json_payload = dec.read_str()?;
+        } else if !merge {
+            self.json_payload = "";
+        }
+        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(229, 231) {
+            self.self_describing = __b;
+        } else if !merge {
+            self.self_describing = ::core::default::Default::default();
+        }
+        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2(522, 526) {
+            self.test_opaque_splice = __b;
+        } else if !merge {
+            self.test_opaque_splice = ::core::default::Default::default();
+        }
+        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag2(586, 590) {
+            self.test_opaque_splice_shrink = __b;
+        } else if !merge {
+            self.test_opaque_splice_shrink = ::core::default::Default::default();
+        }
+        if dec.is_empty() {
+            return ::core::result::Result::Ok(());
+        }
+        #[cold]
+        #[inline(never)]
+        fn decode_slow<'a>(
+            this: &mut ConformanceRequestBorrowed<'a>,
+            data: &'a [u8],
+            pos: usize,
+            depth: usize,
+        ) -> ::omnibuf::Result<()> {
+            let _ = depth;
+            let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
+            dec.set_position(pos);
+            while let ::core::option::Option::Some(raw_tag) = dec.next_raw_tag()? {
+                match raw_tag {
+                    26 => {
+                        this.test_name = dec.read_str()?;
+                    }
+                    42 => {
+                        this.message_type = dec.read_str()?;
+                    }
+                    49 => {
+                        this.tier = dec.read_sint()? as i32;
+                    }
+                    65 => {
+                        this.requested_output_format = dec.read_sint()? as i32;
+                    }
+                    91 => {
+                        this.omnibuf_payload = dec.read_bytes()?;
+                    }
+                    106 => {
+                        this.json_payload = dec.read_str()?;
+                    }
+                    114 => {
+                        this.self_describing = false;
+                    }
+                    115 => {
+                        this.self_describing = true;
+                    }
+                    130 => {
+                        this.test_opaque_splice = false;
+                    }
+                    131 => {
+                        this.test_opaque_splice = true;
+                    }
+                    146 => {
+                        this.test_opaque_splice_shrink = false;
+                    }
+                    147 => {
+                        this.test_opaque_splice_shrink = true;
+                    }
+                    _ => dec.skip_unknown((raw_tag >> 4) as u32, (raw_tag & 0x0F) as u8)?,
                 }
-                2 if wt == 10 => {
-                    self.message_type = dec.read_str()?;
-                }
-                3 if wt == 1 => {
-                    self.tier = dec.read_sint()? as i32;
-                }
-                4 if wt == 1 => {
-                    self.requested_output_format = dec.read_sint()? as i32;
-                }
-                5 if wt == 11 => {
-                    self.omnibuf_payload = dec.read_bytes()?;
-                }
-                6 if wt == 10 => {
-                    self.json_payload = dec.read_str()?;
-                }
-                7 if wt == ::omnibuf::wire::WIRE_BOOL_FALSE
-                    || wt == ::omnibuf::wire::WIRE_BOOL_TRUE =>
-                {
-                    self.self_describing = wt == ::omnibuf::wire::WIRE_BOOL_TRUE;
-                }
-                8 if wt == ::omnibuf::wire::WIRE_BOOL_FALSE
-                    || wt == ::omnibuf::wire::WIRE_BOOL_TRUE =>
-                {
-                    self.test_opaque_splice = wt == ::omnibuf::wire::WIRE_BOOL_TRUE;
-                }
-                9 if wt == ::omnibuf::wire::WIRE_BOOL_FALSE
-                    || wt == ::omnibuf::wire::WIRE_BOOL_TRUE =>
-                {
-                    self.test_opaque_splice_shrink = wt == ::omnibuf::wire::WIRE_BOOL_TRUE;
-                }
-                _ => dec.skip_unknown(fnum, wt)?,
             }
+            ::core::result::Result::Ok(())
         }
-        ::core::result::Result::Ok(())
+        decode_slow(self, dec.data(), dec.position(), depth)
     }
 }
 
@@ -465,7 +689,7 @@ impl<'a> OpaqueConformanceRequest<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_tier);
         }
-        self.dir.read_sint(&self.raw, 3).unwrap_or(0) as i32
+        self.dir.read_sint(&self.raw, 3).map_or(0i32, |v| v as i32)
     }
     #[inline]
     pub fn set_tier(&mut self, v: i32) {
@@ -483,7 +707,7 @@ impl<'a> OpaqueConformanceRequest<'a> {
                     d.f_requested_output_format
                 });
         }
-        self.dir.read_sint(&self.raw, 4).unwrap_or(0) as i32
+        self.dir.read_sint(&self.raw, 4).map_or(0i32, |v| v as i32)
     }
     #[inline]
     pub fn set_requested_output_format(&mut self, v: i32) {
@@ -677,7 +901,22 @@ pub struct ConformanceResponse {
 impl ConformanceResponse {
     #[inline]
     pub fn marshal_omnibuf(&self) -> ::std::vec::Vec<u8> {
-        let cap = <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128);
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let mut dst = ::std::vec::Vec::with_capacity(max_sz + 8);
+            // SAFETY: `max_sz <= 16_383` guarantees 2-byte container headers and `dst` has >= `max_sz + 8` writable bytes.
+            unsafe {
+                let start = dst.as_mut_ptr();
+                let end = <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, true);
+                dst.set_len(end.offset_from(start) as usize);
+            }
+            return dst;
+        }
+        let cap = if max_sz < usize::MAX {
+            max_sz.saturating_add(32)
+        } else {
+            <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128)
+        };
         let mut dst = ::std::vec::Vec::with_capacity(cap);
         self.marshal_omnibuf_append(&mut dst);
         dst
@@ -692,9 +931,66 @@ impl ConformanceResponse {
     pub fn unmarshal_omnibuf(&mut self, data: &[u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::Message>::decode_omnibuf(self, data)
     }
+
+    #[inline]
+    pub fn get_parse_error(&self) -> &str {
+        self.parse_error.as_str()
+    }
+
+    #[inline]
+    pub fn get_serialize_error(&self) -> &str {
+        self.serialize_error.as_str()
+    }
+
+    #[inline]
+    pub fn get_runtime_error(&self) -> &str {
+        self.runtime_error.as_str()
+    }
+
+    #[inline]
+    pub fn get_skipped(&self) -> &str {
+        self.skipped.as_str()
+    }
+
+    #[inline]
+    pub fn get_omnibuf_payload(&self) -> &[u8] {
+        self.omnibuf_payload.as_slice()
+    }
+
+    #[inline]
+    pub fn get_json_payload(&self) -> &str {
+        self.json_payload.as_str()
+    }
 }
 
 impl ::omnibuf::Message for ConformanceResponse {
+    #[inline(always)]
+    fn __omnibuf_max_wire_size(&self) -> usize {
+        let mut __sz = 18usize;
+        __sz = __sz.saturating_add(self.parse_error.len());
+        __sz = __sz.saturating_add(self.serialize_error.len());
+        __sz = __sz.saturating_add(self.runtime_error.len());
+        __sz = __sz.saturating_add(self.skipped.len());
+        __sz = __sz.saturating_add(self.omnibuf_payload.len());
+        __sz = __sz.saturating_add(self.json_payload.len());
+        __sz
+    }
+
+    #[inline(always)]
+    unsafe fn __omnibuf_encode_raw(&self, mut ptr: *mut u8, deterministic: bool) -> *mut u8 {
+        let _ = deterministic;
+        // SAFETY: Caller guarantees `__omnibuf_max_wire_size(self) <= 16_383` and `ptr` has >= `max_wire_size + 8` writable bytes.
+        unsafe {
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 1, self.parse_error.as_str());
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 2, self.serialize_error.as_str());
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 3, self.runtime_error.as_str());
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 4, self.skipped.as_str());
+            ptr = ::omnibuf::codec::raw_write_bytes(ptr, 5, self.omnibuf_payload.as_slice());
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 6, self.json_payload.as_str());
+        }
+        ptr
+    }
+
     #[inline]
     fn encode_omnibuf_append(
         &self,
@@ -702,6 +998,21 @@ impl ::omnibuf::Message for ConformanceResponse {
         deterministic: bool,
     ) -> ::omnibuf::Result<()> {
         let _ = deterministic;
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let len = dst.len();
+            if dst.capacity() - len < max_sz + 8 {
+                dst.reserve(max_sz + 8);
+            }
+            // SAFETY: `max_sz <= 16_383` and `dst` has at least `max_sz + 8` writable bytes at `len`.
+            unsafe {
+                let start = dst.as_mut_ptr().add(len);
+                let end =
+                    <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, deterministic);
+                dst.set_len(len + end.offset_from(start) as usize);
+            }
+            return ::core::result::Result::Ok(());
+        }
         {
             let __max = (60usize)
                 .checked_add(self.parse_error.len())
@@ -734,26 +1045,35 @@ impl ::omnibuf::Message for ConformanceResponse {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf();
-        }
         if dec.consume_tag1(53) {
             dec.read_str_into(&mut self.parse_error)?;
+        } else if !merge {
+            self.parse_error.clear();
         }
         if dec.consume_tag1(85) {
             dec.read_str_into(&mut self.serialize_error)?;
+        } else if !merge {
+            self.serialize_error.clear();
         }
         if dec.consume_tag1(117) {
             dec.read_str_into(&mut self.runtime_error)?;
+        } else if !merge {
+            self.runtime_error.clear();
         }
         if dec.consume_tag1(149) {
             dec.read_str_into(&mut self.skipped)?;
+        } else if !merge {
+            self.skipped.clear();
         }
         if dec.consume_tag1(183) {
             dec.read_bytes_into(&mut self.omnibuf_payload)?;
+        } else if !merge {
+            self.omnibuf_payload.clear();
         }
         if dec.consume_tag1(213) {
             dec.read_str_into(&mut self.json_payload)?;
+        } else if !merge {
+            self.json_payload.clear();
         }
         if dec.is_empty() {
             return ::core::result::Result::Ok(());
@@ -887,10 +1207,40 @@ impl<'a> ConformanceResponseBorrowed<'a> {
     pub fn unmarshal_omnibuf(&mut self, data: &'a [u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)
     }
+
+    #[inline]
+    pub fn get_parse_error(&self) -> &'a str {
+        self.parse_error
+    }
+
+    #[inline]
+    pub fn get_serialize_error(&self) -> &'a str {
+        self.serialize_error
+    }
+
+    #[inline]
+    pub fn get_runtime_error(&self) -> &'a str {
+        self.runtime_error
+    }
+
+    #[inline]
+    pub fn get_skipped(&self) -> &'a str {
+        self.skipped
+    }
+
+    #[inline]
+    pub fn get_omnibuf_payload(&self) -> &'a [u8] {
+        self.omnibuf_payload
+    }
+
+    #[inline]
+    pub fn get_json_payload(&self) -> &'a str {
+        self.json_payload
+    }
 }
 
 impl<'a> ::omnibuf::DecodeBorrowed<'a> for ConformanceResponseBorrowed<'a> {
-    #[inline]
+    #[inline(always)]
     fn decode_omnibuf_borrowed_at_depth(
         &mut self,
         data: &'a [u8],
@@ -898,33 +1248,76 @@ impl<'a> ::omnibuf::DecodeBorrowed<'a> for ConformanceResponseBorrowed<'a> {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf_borrowed();
+        if dec.consume_tag1(53) {
+            self.parse_error = dec.read_str()?;
+        } else if !merge {
+            self.parse_error = "";
         }
-        while let ::core::option::Option::Some((fnum, wt)) = dec.next_tag()? {
-            match fnum {
-                1 if wt == 10 => {
-                    self.parse_error = dec.read_str()?;
+        if dec.consume_tag1(85) {
+            self.serialize_error = dec.read_str()?;
+        } else if !merge {
+            self.serialize_error = "";
+        }
+        if dec.consume_tag1(117) {
+            self.runtime_error = dec.read_str()?;
+        } else if !merge {
+            self.runtime_error = "";
+        }
+        if dec.consume_tag1(149) {
+            self.skipped = dec.read_str()?;
+        } else if !merge {
+            self.skipped = "";
+        }
+        if dec.consume_tag1(183) {
+            self.omnibuf_payload = dec.read_bytes()?;
+        } else if !merge {
+            self.omnibuf_payload = &[];
+        }
+        if dec.consume_tag1(213) {
+            self.json_payload = dec.read_str()?;
+        } else if !merge {
+            self.json_payload = "";
+        }
+        if dec.is_empty() {
+            return ::core::result::Result::Ok(());
+        }
+        #[cold]
+        #[inline(never)]
+        fn decode_slow<'a>(
+            this: &mut ConformanceResponseBorrowed<'a>,
+            data: &'a [u8],
+            pos: usize,
+            depth: usize,
+        ) -> ::omnibuf::Result<()> {
+            let _ = depth;
+            let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
+            dec.set_position(pos);
+            while let ::core::option::Option::Some(raw_tag) = dec.next_raw_tag()? {
+                match raw_tag {
+                    26 => {
+                        this.parse_error = dec.read_str()?;
+                    }
+                    42 => {
+                        this.serialize_error = dec.read_str()?;
+                    }
+                    58 => {
+                        this.runtime_error = dec.read_str()?;
+                    }
+                    74 => {
+                        this.skipped = dec.read_str()?;
+                    }
+                    91 => {
+                        this.omnibuf_payload = dec.read_bytes()?;
+                    }
+                    106 => {
+                        this.json_payload = dec.read_str()?;
+                    }
+                    _ => dec.skip_unknown((raw_tag >> 4) as u32, (raw_tag & 0x0F) as u8)?,
                 }
-                2 if wt == 10 => {
-                    self.serialize_error = dec.read_str()?;
-                }
-                3 if wt == 10 => {
-                    self.runtime_error = dec.read_str()?;
-                }
-                4 if wt == 10 => {
-                    self.skipped = dec.read_str()?;
-                }
-                5 if wt == 11 => {
-                    self.omnibuf_payload = dec.read_bytes()?;
-                }
-                6 if wt == 10 => {
-                    self.json_payload = dec.read_str()?;
-                }
-                _ => dec.skip_unknown(fnum, wt)?,
             }
+            ::core::result::Result::Ok(())
         }
-        ::core::result::Result::Ok(())
+        decode_slow(self, dec.data(), dec.position(), depth)
     }
 }
 
@@ -1193,7 +1586,22 @@ pub struct AllTypesSubMsg {
 impl AllTypesSubMsg {
     #[inline]
     pub fn marshal_omnibuf(&self) -> ::std::vec::Vec<u8> {
-        let cap = <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128);
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let mut dst = ::std::vec::Vec::with_capacity(max_sz + 8);
+            // SAFETY: `max_sz <= 16_383` guarantees 2-byte container headers and `dst` has >= `max_sz + 8` writable bytes.
+            unsafe {
+                let start = dst.as_mut_ptr();
+                let end = <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, true);
+                dst.set_len(end.offset_from(start) as usize);
+            }
+            return dst;
+        }
+        let cap = if max_sz < usize::MAX {
+            max_sz.saturating_add(32)
+        } else {
+            <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128)
+        };
         let mut dst = ::std::vec::Vec::with_capacity(cap);
         self.marshal_omnibuf_append(&mut dst);
         dst
@@ -1208,9 +1616,49 @@ impl AllTypesSubMsg {
     pub fn unmarshal_omnibuf(&mut self, data: &[u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::Message>::decode_omnibuf(self, data)
     }
+
+    #[inline]
+    pub fn get_id(&self) -> u32 {
+        self.id
+    }
+
+    #[inline]
+    pub fn get_label(&self) -> &str {
+        self.label.as_str()
+    }
+
+    #[inline]
+    pub fn get_flag(&self) -> bool {
+        self.flag
+    }
+
+    #[inline]
+    pub fn get_score(&self) -> i64 {
+        self.score
+    }
 }
 
 impl ::omnibuf::Message for AllTypesSubMsg {
+    #[inline(always)]
+    fn __omnibuf_max_wire_size(&self) -> usize {
+        let mut __sz = 24usize;
+        __sz = __sz.saturating_add(self.label.len());
+        __sz
+    }
+
+    #[inline(always)]
+    unsafe fn __omnibuf_encode_raw(&self, mut ptr: *mut u8, deterministic: bool) -> *mut u8 {
+        let _ = deterministic;
+        // SAFETY: Caller guarantees `__omnibuf_max_wire_size(self) <= 16_383` and `ptr` has >= `max_wire_size + 8` writable bytes.
+        unsafe {
+            ptr = ::omnibuf::codec::raw_write_uint(ptr, 1, u64::from(self.id));
+            ptr = ::omnibuf::codec::raw_write_string(ptr, 2, self.label.as_str());
+            ptr = ::omnibuf::codec::raw_write_bool(ptr, 3, self.flag);
+            ptr = ::omnibuf::codec::raw_write_sint(ptr, 4, self.score);
+        }
+        ptr
+    }
+
     #[inline]
     fn encode_omnibuf_append(
         &self,
@@ -1218,6 +1666,21 @@ impl ::omnibuf::Message for AllTypesSubMsg {
         deterministic: bool,
     ) -> ::omnibuf::Result<()> {
         let _ = deterministic;
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let len = dst.len();
+            if dst.capacity() - len < max_sz + 8 {
+                dst.reserve(max_sz + 8);
+            }
+            // SAFETY: `max_sz <= 16_383` and `dst` has at least `max_sz + 8` writable bytes at `len`.
+            unsafe {
+                let start = dst.as_mut_ptr().add(len);
+                let end =
+                    <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, deterministic);
+                dst.set_len(len + end.offset_from(start) as usize);
+            }
+            return ::core::result::Result::Ok(());
+        }
         {
             let __max = (31usize)
                 .checked_add(self.label.len())
@@ -1243,20 +1706,25 @@ impl ::omnibuf::Message for AllTypesSubMsg {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf();
-        }
         if dec.consume_tag1(33) {
             self.id = dec.read_uint()? as u32;
+        } else if !merge {
+            self.id = ::core::default::Default::default();
         }
         if dec.consume_tag1(85) {
             dec.read_str_into(&mut self.label)?;
+        } else if !merge {
+            self.label.clear();
         }
         if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(101, 103) {
             self.flag = __b;
+        } else if !merge {
+            self.flag = ::core::default::Default::default();
         }
         if dec.consume_tag1(131) {
             self.score = dec.read_sint()?;
+        } else if !merge {
+            self.score = ::core::default::Default::default();
         }
         if dec.is_empty() {
             return ::core::result::Result::Ok(());
@@ -1364,10 +1832,30 @@ impl<'a> AllTypesSubMsgBorrowed<'a> {
     pub fn unmarshal_omnibuf(&mut self, data: &'a [u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)
     }
+
+    #[inline]
+    pub fn get_id(&self) -> u32 {
+        self.id
+    }
+
+    #[inline]
+    pub fn get_label(&self) -> &'a str {
+        self.label
+    }
+
+    #[inline]
+    pub fn get_flag(&self) -> bool {
+        self.flag
+    }
+
+    #[inline]
+    pub fn get_score(&self) -> i64 {
+        self.score
+    }
 }
 
 impl<'a> ::omnibuf::DecodeBorrowed<'a> for AllTypesSubMsgBorrowed<'a> {
-    #[inline]
+    #[inline(always)]
     fn decode_omnibuf_borrowed_at_depth(
         &mut self,
         data: &'a [u8],
@@ -1375,29 +1863,63 @@ impl<'a> ::omnibuf::DecodeBorrowed<'a> for AllTypesSubMsgBorrowed<'a> {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf_borrowed();
+        if dec.consume_tag1(33) {
+            self.id = dec.read_uint()? as u32;
+        } else if !merge {
+            self.id = ::core::default::Default::default();
         }
-        while let ::core::option::Option::Some((fnum, wt)) = dec.next_tag()? {
-            match fnum {
-                1 if wt == 0 => {
-                    self.id = dec.read_uint()? as u32;
+        if dec.consume_tag1(85) {
+            self.label = dec.read_str()?;
+        } else if !merge {
+            self.label = "";
+        }
+        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(101, 103) {
+            self.flag = __b;
+        } else if !merge {
+            self.flag = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(131) {
+            self.score = dec.read_sint()?;
+        } else if !merge {
+            self.score = ::core::default::Default::default();
+        }
+        if dec.is_empty() {
+            return ::core::result::Result::Ok(());
+        }
+        #[cold]
+        #[inline(never)]
+        fn decode_slow<'a>(
+            this: &mut AllTypesSubMsgBorrowed<'a>,
+            data: &'a [u8],
+            pos: usize,
+            depth: usize,
+        ) -> ::omnibuf::Result<()> {
+            let _ = depth;
+            let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
+            dec.set_position(pos);
+            while let ::core::option::Option::Some(raw_tag) = dec.next_raw_tag()? {
+                match raw_tag {
+                    16 => {
+                        this.id = dec.read_uint()? as u32;
+                    }
+                    42 => {
+                        this.label = dec.read_str()?;
+                    }
+                    50 => {
+                        this.flag = false;
+                    }
+                    51 => {
+                        this.flag = true;
+                    }
+                    65 => {
+                        this.score = dec.read_sint()?;
+                    }
+                    _ => dec.skip_unknown((raw_tag >> 4) as u32, (raw_tag & 0x0F) as u8)?,
                 }
-                2 if wt == 10 => {
-                    self.label = dec.read_str()?;
-                }
-                3 if wt == ::omnibuf::wire::WIRE_BOOL_FALSE
-                    || wt == ::omnibuf::wire::WIRE_BOOL_TRUE =>
-                {
-                    self.flag = wt == ::omnibuf::wire::WIRE_BOOL_TRUE;
-                }
-                4 if wt == 1 => {
-                    self.score = dec.read_sint()?;
-                }
-                _ => dec.skip_unknown(fnum, wt)?,
             }
+            ::core::result::Result::Ok(())
         }
-        ::core::result::Result::Ok(())
+        decode_slow(self, dec.data(), dec.position(), depth)
     }
 }
 
@@ -1489,7 +2011,7 @@ impl<'a> OpaqueAllTypesSubMsg<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_id);
         }
-        self.dir.read_uint(&self.raw, 1).unwrap_or(0) as u32
+        self.dir.read_uint(&self.raw, 1).map_or(0u32, |v| v as u32)
     }
     #[inline]
     pub fn set_id(&mut self, v: u32) {
@@ -1537,7 +2059,7 @@ impl<'a> OpaqueAllTypesSubMsg<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_score);
         }
-        self.dir.read_sint(&self.raw, 4).unwrap_or(0)
+        self.dir.read_sint(&self.raw, 4).unwrap_or(0i64)
     }
     #[inline]
     pub fn set_score(&mut self, v: i64) {
@@ -1655,6 +2177,66 @@ impl TestAllTypes {
         <Self as ::omnibuf::Message>::decode_omnibuf(self, data)
     }
 
+    #[inline]
+    pub fn get_f1_uint32(&self) -> u32 {
+        self.f1_uint32
+    }
+
+    #[inline]
+    pub fn get_f2_uint64(&self) -> u64 {
+        self.f2_uint64
+    }
+
+    #[inline]
+    pub fn get_f3_sint32(&self) -> i32 {
+        self.f3_sint32
+    }
+
+    #[inline]
+    pub fn get_f4_sint64(&self) -> i64 {
+        self.f4_sint64
+    }
+
+    #[inline]
+    pub fn get_f5_bool(&self) -> bool {
+        self.f5_bool
+    }
+
+    #[inline]
+    pub fn get_f6_string(&self) -> &str {
+        self.f6_string.as_str()
+    }
+
+    #[inline]
+    pub fn get_f7_bytes(&self) -> &[u8] {
+        self.f7_bytes.as_slice()
+    }
+
+    #[inline]
+    pub fn get_f13_float32(&self) -> f32 {
+        self.f13_float32
+    }
+
+    #[inline]
+    pub fn get_f14_float64(&self) -> f64 {
+        self.f14_float64
+    }
+
+    #[inline]
+    pub fn get_f15_fixed32(&self) -> u32 {
+        self.f15_fixed32
+    }
+
+    #[inline]
+    pub fn get_f16_fixed64(&self) -> u64 {
+        self.f16_fixed64
+    }
+
+    #[inline]
+    pub fn get_f20_overflow_str(&self) -> &str {
+        self.f20_overflow_str.as_str()
+    }
+
     fn __omnibuf_base_schema_meta() -> ::omnibuf::SchemaMeta {
         ::omnibuf::SchemaMeta {
             type_name: ::std::string::String::from("TestAllTypes"),
@@ -1761,29 +2343,40 @@ impl ::omnibuf::Message for TestAllTypes {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf();
-        }
         if dec.consume_tag1(33) {
             self.f1_uint32 = dec.read_uint()? as u32;
+        } else if !merge {
+            self.f1_uint32 = ::core::default::Default::default();
         }
         if dec.consume_tag1(65) {
             self.f2_uint64 = dec.read_uint()?;
+        } else if !merge {
+            self.f2_uint64 = ::core::default::Default::default();
         }
         if dec.consume_tag1(99) {
             self.f3_sint32 = dec.read_sint()? as i32;
+        } else if !merge {
+            self.f3_sint32 = ::core::default::Default::default();
         }
         if dec.consume_tag1(131) {
             self.f4_sint64 = dec.read_sint()?;
+        } else if !merge {
+            self.f4_sint64 = ::core::default::Default::default();
         }
         if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(165, 167) {
             self.f5_bool = __b;
+        } else if !merge {
+            self.f5_bool = ::core::default::Default::default();
         }
         if dec.consume_tag1(213) {
             dec.read_str_into(&mut self.f6_string)?;
+        } else if !merge {
+            self.f6_string.clear();
         }
         if dec.consume_tag1(247) {
             dec.read_bytes_into(&mut self.f7_bytes)?;
+        } else if !merge {
+            self.f7_bytes.clear();
         }
         if dec.consume_tag2(562) {
             let pos = dec.position();
@@ -1792,9 +2385,11 @@ impl ::omnibuf::Message for TestAllTypes {
                 dec.data(),
                 pos,
                 depth,
-                true,
+                merge,
             )?;
             dec.set_position(next_pos);
+        } else if !merge && self.f8_sub_msg.is_some() {
+            self.f8_sub_msg = ::core::option::Option::None;
         }
         if dec.consume_tag2(630) {
             let pos = dec.position();
@@ -1803,9 +2398,11 @@ impl ::omnibuf::Message for TestAllTypes {
                 dec.data(),
                 pos,
                 depth,
-                false,
+                !merge,
             )?;
             dec.set_position(next_pos);
+        } else if !merge && !self.f9_string_arr.is_empty() {
+            self.f9_string_arr.clear();
         }
         if dec.consume_tag2(694) {
             let pos = dec.position();
@@ -1814,9 +2411,11 @@ impl ::omnibuf::Message for TestAllTypes {
                 dec.data(),
                 pos,
                 depth,
-                false,
+                !merge,
             )?;
             dec.set_position(next_pos);
+        } else if !merge && !self.f10_uint32_arr.is_empty() {
+            self.f10_uint32_arr.clear();
         }
         if dec.consume_tag2(758) {
             let pos = dec.position();
@@ -1825,9 +2424,11 @@ impl ::omnibuf::Message for TestAllTypes {
                 dec.data(),
                 pos,
                 depth,
-                false,
+                !merge,
             )?;
             dec.set_position(next_pos);
+        } else if !merge && !self.f11_sub_msg_arr.is_empty() {
+            self.f11_sub_msg_arr.clear();
         }
         if dec.consume_tag2(826) {
             let pos = dec.position();
@@ -1838,27 +2439,39 @@ impl ::omnibuf::Message for TestAllTypes {
                     pos,
                     depth,
                     wire_types: ::omnibuf::codec::MapWireTypes::new(10, 0),
-                    reset: false,
+                    reset: !merge,
                 },
                 ::omnibuf::codec::read_elem_string,
                 |b, p, _d| ::omnibuf::codec::read_elem_uint(b, p),
             )?;
             dec.set_position(next_pos);
+        } else if !merge && !self.f12_map_str_uint.is_empty() {
+            self.f12_map_str_uint.clear();
         }
         if dec.consume_tag2(866) {
             self.f13_float32 = dec.read_float32()?;
+        } else if !merge {
+            self.f13_float32 = ::core::default::Default::default();
         }
         if dec.consume_tag2(934) {
             self.f14_float64 = dec.read_float64()?;
+        } else if !merge {
+            self.f14_float64 = ::core::default::Default::default();
         }
         if dec.consume_tag2(978) {
             self.f15_fixed32 = dec.read_fixed32()?;
+        } else if !merge {
+            self.f15_fixed32 = ::core::default::Default::default();
         }
         if dec.consume_tag2(1046) {
             self.f16_fixed64 = dec.read_fixed64()?;
+        } else if !merge {
+            self.f16_fixed64 = ::core::default::Default::default();
         }
         if dec.consume_tag2(1322) {
             dec.read_str_into(&mut self.f20_overflow_str)?;
+        } else if !merge {
+            self.f20_overflow_str.clear();
         }
         if dec.is_empty() {
             return ::core::result::Result::Ok(());
@@ -2218,6 +2831,66 @@ impl<'a> TestAllTypesBorrowed<'a> {
     pub fn unmarshal_omnibuf(&mut self, data: &'a [u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)
     }
+
+    #[inline]
+    pub fn get_f1_uint32(&self) -> u32 {
+        self.f1_uint32
+    }
+
+    #[inline]
+    pub fn get_f2_uint64(&self) -> u64 {
+        self.f2_uint64
+    }
+
+    #[inline]
+    pub fn get_f3_sint32(&self) -> i32 {
+        self.f3_sint32
+    }
+
+    #[inline]
+    pub fn get_f4_sint64(&self) -> i64 {
+        self.f4_sint64
+    }
+
+    #[inline]
+    pub fn get_f5_bool(&self) -> bool {
+        self.f5_bool
+    }
+
+    #[inline]
+    pub fn get_f6_string(&self) -> &'a str {
+        self.f6_string
+    }
+
+    #[inline]
+    pub fn get_f7_bytes(&self) -> &'a [u8] {
+        self.f7_bytes
+    }
+
+    #[inline]
+    pub fn get_f13_float32(&self) -> f32 {
+        self.f13_float32
+    }
+
+    #[inline]
+    pub fn get_f14_float64(&self) -> f64 {
+        self.f14_float64
+    }
+
+    #[inline]
+    pub fn get_f15_fixed32(&self) -> u32 {
+        self.f15_fixed32
+    }
+
+    #[inline]
+    pub fn get_f16_fixed64(&self) -> u64 {
+        self.f16_fixed64
+    }
+
+    #[inline]
+    pub fn get_f20_overflow_str(&self) -> &'a str {
+        self.f20_overflow_str
+    }
 }
 
 impl<'a> ::omnibuf::DecodeBorrowed<'a> for TestAllTypesBorrowed<'a> {
@@ -2229,117 +2902,257 @@ impl<'a> ::omnibuf::DecodeBorrowed<'a> for TestAllTypesBorrowed<'a> {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf_borrowed();
+        if dec.consume_tag1(33) {
+            self.f1_uint32 = dec.read_uint()? as u32;
+        } else if !merge {
+            self.f1_uint32 = ::core::default::Default::default();
         }
-        while let ::core::option::Option::Some((fnum, wt)) = dec.next_tag()? {
-            match fnum {
-                1 if wt == 0 => {
-                    self.f1_uint32 = dec.read_uint()? as u32;
-                }
-                2 if wt == 0 => {
-                    self.f2_uint64 = dec.read_uint()?;
-                }
-                3 if wt == 1 => {
-                    self.f3_sint32 = dec.read_sint()? as i32;
-                }
-                4 if wt == 1 => {
-                    self.f4_sint64 = dec.read_sint()?;
-                }
-                5 if wt == ::omnibuf::wire::WIRE_BOOL_FALSE
-                    || wt == ::omnibuf::wire::WIRE_BOOL_TRUE =>
-                {
-                    self.f5_bool = wt == ::omnibuf::wire::WIRE_BOOL_TRUE;
-                }
-                6 if wt == 10 => {
-                    self.f6_string = dec.read_str()?;
-                }
-                7 if wt == 11 => {
-                    self.f7_bytes = dec.read_bytes()?;
-                }
-                8 if wt == 12 => {
-                    let pos = dec.position();
-                    let next_pos = ::omnibuf::codec::read_opt_sub_msg_borrowed_field(
-                        &mut self.f8_sub_msg,
-                        dec.data(),
-                        pos,
-                        depth,
-                        true,
-                    )?;
-                    dec.set_position(next_pos);
-                }
-                9 if wt == 13 => {
-                    let pos = dec.position();
-                    let next_pos = ::omnibuf::codec::read_scalar_vec_borrowed_field(
-                        &mut self.f9_string_arr,
-                        dec.data(),
-                        pos,
-                        depth,
-                        10,
-                        false,
-                        ::omnibuf::codec::read_elem_str_borrowed,
-                    )?;
-                    dec.set_position(next_pos);
-                }
-                10 if wt == 13 => {
-                    let pos = dec.position();
-                    let next_pos = ::omnibuf::codec::read_scalar_vec_borrowed_field(
-                        &mut self.f10_uint32_arr,
-                        dec.data(),
-                        pos,
-                        depth,
-                        0,
-                        false,
-                        |b, p| ::omnibuf::codec::read_elem_uint(b, p).map(|(v, np)| (v as u32, np)),
-                    )?;
-                    dec.set_position(next_pos);
-                }
-                11 if wt == 13 => {
-                    let pos = dec.position();
-                    let next_pos = ::omnibuf::codec::read_sub_msg_borrowed_vec_field(
-                        &mut self.f11_sub_msg_arr,
-                        dec.data(),
-                        pos,
-                        depth,
-                        false,
-                    )?;
-                    dec.set_position(next_pos);
-                }
-                12 if wt == 14 => {
-                    let pos = dec.position();
-                    let next_pos = ::omnibuf::codec::read_hash_map_borrowed_field(
-                        &mut self.f12_map_str_uint,
-                        ::omnibuf::codec::MapReadCtx {
-                            data: dec.data(),
+        if dec.consume_tag1(65) {
+            self.f2_uint64 = dec.read_uint()?;
+        } else if !merge {
+            self.f2_uint64 = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(99) {
+            self.f3_sint32 = dec.read_sint()? as i32;
+        } else if !merge {
+            self.f3_sint32 = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(131) {
+            self.f4_sint64 = dec.read_sint()?;
+        } else if !merge {
+            self.f4_sint64 = ::core::default::Default::default();
+        }
+        if let ::core::option::Option::Some(__b) = dec.consume_bool_tag1(165, 167) {
+            self.f5_bool = __b;
+        } else if !merge {
+            self.f5_bool = ::core::default::Default::default();
+        }
+        if dec.consume_tag1(213) {
+            self.f6_string = dec.read_str()?;
+        } else if !merge {
+            self.f6_string = "";
+        }
+        if dec.consume_tag1(247) {
+            self.f7_bytes = dec.read_bytes()?;
+        } else if !merge {
+            self.f7_bytes = &[];
+        }
+        if dec.consume_tag2(562) {
+            let pos = dec.position();
+            let next_pos = ::omnibuf::codec::read_opt_sub_msg_borrowed_field(
+                &mut self.f8_sub_msg,
+                dec.data(),
+                pos,
+                depth,
+                merge,
+            )?;
+            dec.set_position(next_pos);
+        } else if !merge && self.f8_sub_msg.is_some() {
+            self.f8_sub_msg = ::core::option::Option::None;
+        }
+        if dec.consume_tag2(630) {
+            let pos = dec.position();
+            let next_pos = ::omnibuf::codec::read_str_borrowed_vec_field(
+                &mut self.f9_string_arr,
+                dec.data(),
+                pos,
+                depth,
+                !merge,
+            )?;
+            dec.set_position(next_pos);
+        } else if !merge && !self.f9_string_arr.is_empty() {
+            self.f9_string_arr.clear();
+        }
+        if dec.consume_tag2(694) {
+            let pos = dec.position();
+            let next_pos = ::omnibuf::codec::read_uint32_vec_field(
+                &mut self.f10_uint32_arr,
+                dec.data(),
+                pos,
+                depth,
+                !merge,
+            )?;
+            dec.set_position(next_pos);
+        } else if !merge && !self.f10_uint32_arr.is_empty() {
+            self.f10_uint32_arr.clear();
+        }
+        if dec.consume_tag2(758) {
+            let pos = dec.position();
+            let next_pos = ::omnibuf::codec::read_sub_msg_borrowed_vec_field(
+                &mut self.f11_sub_msg_arr,
+                dec.data(),
+                pos,
+                depth,
+                !merge,
+            )?;
+            dec.set_position(next_pos);
+        } else if !merge && !self.f11_sub_msg_arr.is_empty() {
+            self.f11_sub_msg_arr.clear();
+        }
+        if dec.consume_tag2(826) {
+            let pos = dec.position();
+            let next_pos = ::omnibuf::codec::read_hash_map_borrowed_field(
+                &mut self.f12_map_str_uint,
+                ::omnibuf::codec::MapReadCtx {
+                    data: dec.data(),
+                    pos,
+                    depth,
+                    wire_types: ::omnibuf::codec::MapWireTypes::new(10, 0),
+                    reset: !merge,
+                },
+                ::omnibuf::codec::read_elem_str_borrowed,
+                |b, p, _d| ::omnibuf::codec::read_elem_uint(b, p),
+            )?;
+            dec.set_position(next_pos);
+        } else if !merge && !self.f12_map_str_uint.is_empty() {
+            self.f12_map_str_uint.clear();
+        }
+        if dec.consume_tag2(866) {
+            self.f13_float32 = dec.read_float32()?;
+        } else if !merge {
+            self.f13_float32 = ::core::default::Default::default();
+        }
+        if dec.consume_tag2(934) {
+            self.f14_float64 = dec.read_float64()?;
+        } else if !merge {
+            self.f14_float64 = ::core::default::Default::default();
+        }
+        if dec.consume_tag2(978) {
+            self.f15_fixed32 = dec.read_fixed32()?;
+        } else if !merge {
+            self.f15_fixed32 = ::core::default::Default::default();
+        }
+        if dec.consume_tag2(1046) {
+            self.f16_fixed64 = dec.read_fixed64()?;
+        } else if !merge {
+            self.f16_fixed64 = ::core::default::Default::default();
+        }
+        if dec.consume_tag2(1322) {
+            self.f20_overflow_str = dec.read_str()?;
+        } else if !merge {
+            self.f20_overflow_str = "";
+        }
+        if dec.is_empty() {
+            return ::core::result::Result::Ok(());
+        }
+        #[cold]
+        #[inline(never)]
+        fn decode_slow<'a>(
+            this: &mut TestAllTypesBorrowed<'a>,
+            data: &'a [u8],
+            pos: usize,
+            depth: usize,
+        ) -> ::omnibuf::Result<()> {
+            let _ = depth;
+            let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
+            dec.set_position(pos);
+            while let ::core::option::Option::Some(raw_tag) = dec.next_raw_tag()? {
+                match raw_tag {
+                    16 => {
+                        this.f1_uint32 = dec.read_uint()? as u32;
+                    }
+                    32 => {
+                        this.f2_uint64 = dec.read_uint()?;
+                    }
+                    49 => {
+                        this.f3_sint32 = dec.read_sint()? as i32;
+                    }
+                    65 => {
+                        this.f4_sint64 = dec.read_sint()?;
+                    }
+                    82 => {
+                        this.f5_bool = false;
+                    }
+                    83 => {
+                        this.f5_bool = true;
+                    }
+                    106 => {
+                        this.f6_string = dec.read_str()?;
+                    }
+                    123 => {
+                        this.f7_bytes = dec.read_bytes()?;
+                    }
+                    140 => {
+                        let pos = dec.position();
+                        let next_pos = ::omnibuf::codec::read_opt_sub_msg_borrowed_field(
+                            &mut this.f8_sub_msg,
+                            dec.data(),
                             pos,
                             depth,
-                            wire_types: ::omnibuf::codec::MapWireTypes::new(10, 0),
-                            reset: false,
-                        },
-                        ::omnibuf::codec::read_elem_str_borrowed,
-                        |b, p, _d| ::omnibuf::codec::read_elem_uint(b, p),
-                    )?;
-                    dec.set_position(next_pos);
+                            true,
+                        )?;
+                        dec.set_position(next_pos);
+                    }
+                    157 => {
+                        let pos = dec.position();
+                        let next_pos = ::omnibuf::codec::read_str_borrowed_vec_field(
+                            &mut this.f9_string_arr,
+                            dec.data(),
+                            pos,
+                            depth,
+                            false,
+                        )?;
+                        dec.set_position(next_pos);
+                    }
+                    173 => {
+                        let pos = dec.position();
+                        let next_pos = ::omnibuf::codec::read_uint32_vec_field(
+                            &mut this.f10_uint32_arr,
+                            dec.data(),
+                            pos,
+                            depth,
+                            false,
+                        )?;
+                        dec.set_position(next_pos);
+                    }
+                    189 => {
+                        let pos = dec.position();
+                        let next_pos = ::omnibuf::codec::read_sub_msg_borrowed_vec_field(
+                            &mut this.f11_sub_msg_arr,
+                            dec.data(),
+                            pos,
+                            depth,
+                            false,
+                        )?;
+                        dec.set_position(next_pos);
+                    }
+                    206 => {
+                        let pos = dec.position();
+                        let next_pos = ::omnibuf::codec::read_hash_map_borrowed_field(
+                            &mut this.f12_map_str_uint,
+                            ::omnibuf::codec::MapReadCtx {
+                                data: dec.data(),
+                                pos,
+                                depth,
+                                wire_types: ::omnibuf::codec::MapWireTypes::new(10, 0),
+                                reset: false,
+                            },
+                            ::omnibuf::codec::read_elem_str_borrowed,
+                            |b, p, _d| ::omnibuf::codec::read_elem_uint(b, p),
+                        )?;
+                        dec.set_position(next_pos);
+                    }
+                    216 => {
+                        this.f13_float32 = dec.read_float32()?;
+                    }
+                    233 => {
+                        this.f14_float64 = dec.read_float64()?;
+                    }
+                    244 => {
+                        this.f15_fixed32 = dec.read_fixed32()?;
+                    }
+                    261 => {
+                        this.f16_fixed64 = dec.read_fixed64()?;
+                    }
+                    330 => {
+                        this.f20_overflow_str = dec.read_str()?;
+                    }
+                    _ => dec.skip_unknown((raw_tag >> 4) as u32, (raw_tag & 0x0F) as u8)?,
                 }
-                13 if wt == 8 => {
-                    self.f13_float32 = dec.read_float32()?;
-                }
-                14 if wt == 9 => {
-                    self.f14_float64 = dec.read_float64()?;
-                }
-                15 if wt == 4 => {
-                    self.f15_fixed32 = dec.read_fixed32()?;
-                }
-                16 if wt == 5 => {
-                    self.f16_fixed64 = dec.read_fixed64()?;
-                }
-                20 if wt == 10 => {
-                    self.f20_overflow_str = dec.read_str()?;
-                }
-                _ => dec.skip_unknown(fnum, wt)?,
             }
+            ::core::result::Result::Ok(())
         }
-        ::core::result::Result::Ok(())
+        decode_slow(self, dec.data(), dec.position(), depth)
     }
 
     #[inline]
@@ -2475,7 +3288,7 @@ impl<'a> OpaqueTestAllTypes<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_f1_uint32);
         }
-        self.dir.read_uint(&self.raw, 1).unwrap_or(0) as u32
+        self.dir.read_uint(&self.raw, 1).map_or(0u32, |v| v as u32)
     }
     #[inline]
     pub fn set_f1_uint32(&mut self, v: u32) {
@@ -2491,7 +3304,7 @@ impl<'a> OpaqueTestAllTypes<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_f2_uint64);
         }
-        self.dir.read_uint(&self.raw, 2).unwrap_or(0)
+        self.dir.read_uint(&self.raw, 2).unwrap_or(0u64)
     }
     #[inline]
     pub fn set_f2_uint64(&mut self, v: u64) {
@@ -2507,7 +3320,7 @@ impl<'a> OpaqueTestAllTypes<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_f3_sint32);
         }
-        self.dir.read_sint(&self.raw, 3).unwrap_or(0) as i32
+        self.dir.read_sint(&self.raw, 3).map_or(0i32, |v| v as i32)
     }
     #[inline]
     pub fn set_f3_sint32(&mut self, v: i32) {
@@ -2523,7 +3336,7 @@ impl<'a> OpaqueTestAllTypes<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_f4_sint64);
         }
-        self.dir.read_sint(&self.raw, 4).unwrap_or(0)
+        self.dir.read_sint(&self.raw, 4).unwrap_or(0i64)
     }
     #[inline]
     pub fn set_f4_sint64(&mut self, v: i64) {
@@ -2818,7 +3631,7 @@ impl<'a> OpaqueTestAllTypes<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_f13_float32);
         }
-        self.dir.read_float32(&self.raw, 13).unwrap_or(0.0)
+        self.dir.read_float32(&self.raw, 13).unwrap_or(0.0_f32)
     }
     #[inline]
     pub fn set_f13_float32(&mut self, v: f32) {
@@ -2834,7 +3647,7 @@ impl<'a> OpaqueTestAllTypes<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_f14_float64);
         }
-        self.dir.read_float64(&self.raw, 14).unwrap_or(0.0)
+        self.dir.read_float64(&self.raw, 14).unwrap_or(0.0_f64)
     }
     #[inline]
     pub fn set_f14_float64(&mut self, v: f64) {
@@ -2850,7 +3663,7 @@ impl<'a> OpaqueTestAllTypes<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_f15_fixed32);
         }
-        self.dir.read_fixed32(&self.raw, 15).unwrap_or(0)
+        self.dir.read_fixed32(&self.raw, 15).unwrap_or(0u32)
     }
     #[inline]
     pub fn set_f15_fixed32(&mut self, v: u32) {
@@ -2866,7 +3679,7 @@ impl<'a> OpaqueTestAllTypes<'a> {
                 .as_deref()
                 .map_or_else(::core::default::Default::default, |d| d.f_f16_fixed64);
         }
-        self.dir.read_fixed64(&self.raw, 16).unwrap_or(0)
+        self.dir.read_fixed64(&self.raw, 16).unwrap_or(0u64)
     }
     #[inline]
     pub fn set_f16_fixed64(&mut self, v: u64) {

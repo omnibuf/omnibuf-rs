@@ -13,41 +13,41 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 133,
-          "opsPerSec": 7511693,
+          "nsPerOp": 67,
+          "opsPerSec": 14850326,
           "wireBytes": 366,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (#[derive(OmniBuf)])",
-          "nsPerOp": 139,
-          "opsPerSec": 7206064,
+          "nsPerOp": 69,
+          "opsPerSec": 14479996,
           "wireBytes": 366,
           "highlight": true
         },
         {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 209,
-          "opsPerSec": 4788333,
+          "nsPerOp": 172,
+          "opsPerSec": 5823537,
           "wireBytes": 341
         },
         {
           "name": "prost (Protobuf)",
-          "nsPerOp": 240,
-          "opsPerSec": 4170893,
+          "nsPerOp": 241,
+          "opsPerSec": 4144010,
           "wireBytes": 341
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 636,
-          "opsPerSec": 1572136,
+          "nsPerOp": 634,
+          "opsPerSec": 1576871,
           "wireBytes": 626
         },
         {
           "name": "serde_json",
-          "nsPerOp": 784,
-          "opsPerSec": 1276187,
+          "nsPerOp": 779,
+          "opsPerSec": 1283901,
           "wireBytes": 803
         }
       ]
@@ -58,37 +58,48 @@
       "unit": "ns",
       "results": [
         {
+          "name": "OmniBuf (#[derive(OmniBuf)])",
+          "nsPerOp": 75,
+          "opsPerSec": 13305078,
+          "highlight": true
+        },
+        {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 322,
-          "opsPerSec": 3106465,
+          "nsPerOp": 76,
+          "opsPerSec": 13206769,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "OmniBuf (#[derive(OmniBuf)])",
-          "nsPerOp": 348,
-          "opsPerSec": 2870733,
+          "name": "OmniBuf (Zero-Copy Borrowed)",
+          "nsPerOp": 142,
+          "opsPerSec": 7048632,
           "highlight": true
         },
         {
+          "name": "buffa (Zero-Copy View)",
+          "nsPerOp": 336,
+          "opsPerSec": 2978708
+        },
+        {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 547,
-          "opsPerSec": 1828609
+          "nsPerOp": 423,
+          "opsPerSec": 2364144
         },
         {
           "name": "prost (Protobuf)",
-          "nsPerOp": 709,
-          "opsPerSec": 1410967
+          "nsPerOp": 562,
+          "opsPerSec": 1777911
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 875,
-          "opsPerSec": 1143177
+          "nsPerOp": 869,
+          "opsPerSec": 1151279
         },
         {
           "name": "serde_json",
-          "nsPerOp": 1271,
-          "opsPerSec": 786839
+          "nsPerOp": 1269,
+          "opsPerSec": 788325
         }
       ]
     },
@@ -100,29 +111,29 @@
         {
           "name": "OmniBuf (Generated)",
           "nsPerOp": 76,
-          "opsPerSec": 13147382,
+          "opsPerSec": 13207342,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 372,
-          "opsPerSec": 2686170
+          "nsPerOp": 325,
+          "opsPerSec": 3081471
         },
         {
           "name": "prost (Protobuf)",
-          "nsPerOp": 695,
-          "opsPerSec": 1438543
+          "nsPerOp": 681,
+          "opsPerSec": 1468942
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 869,
-          "opsPerSec": 1150389
+          "nsPerOp": 958,
+          "opsPerSec": 1043361
         },
         {
           "name": "serde_json",
-          "nsPerOp": 1261,
-          "opsPerSec": 792749
+          "nsPerOp": 1257,
+          "opsPerSec": 795392
         }
       ]
     },
@@ -133,30 +144,30 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 224,
-          "opsPerSec": 4459714,
+          "nsPerOp": 221,
+          "opsPerSec": 4530498,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 742,
-          "opsPerSec": 1347464
+          "nsPerOp": 694,
+          "opsPerSec": 1440286
         },
         {
           "name": "prost (Protobuf)",
-          "nsPerOp": 970,
-          "opsPerSec": 1031183
+          "nsPerOp": 924,
+          "opsPerSec": 1082127
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 1536,
-          "opsPerSec": 651231
+          "nsPerOp": 1524,
+          "opsPerSec": 656363
         },
         {
           "name": "serde_json",
-          "nsPerOp": 2102,
-          "opsPerSec": 475766
+          "nsPerOp": 2085,
+          "opsPerSec": 479654
         }
       ]
     },
@@ -166,42 +177,42 @@
       "unit": "ns",
       "results": [
         {
-          "name": "OmniBuf (#[derive(OmniBuf)])",
-          "nsPerOp": 898,
-          "opsPerSec": 1114192,
-          "wireBytes": 39256,
-          "highlight": true
-        },
-        {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 1012,
-          "opsPerSec": 988373,
+          "nsPerOp": 884,
+          "opsPerSec": 1131031,
           "wireBytes": 39256,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 1061,
-          "opsPerSec": 942454,
+          "nsPerOp": 886,
+          "opsPerSec": 1128655,
           "wireBytes": 39227
         },
         {
+          "name": "OmniBuf (#[derive(OmniBuf)])",
+          "nsPerOp": 1001,
+          "opsPerSec": 999321,
+          "wireBytes": 39256,
+          "highlight": true
+        },
+        {
           "name": "prost (Protobuf)",
-          "nsPerOp": 1092,
-          "opsPerSec": 915787,
+          "nsPerOp": 1076,
+          "opsPerSec": 929531,
           "wireBytes": 39227
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 1701,
-          "opsPerSec": 587989,
+          "nsPerOp": 1643,
+          "opsPerSec": 608602,
           "wireBytes": 39508
         },
         {
           "name": "serde_json",
-          "nsPerOp": 14517,
-          "opsPerSec": 68883,
+          "nsPerOp": 14454,
+          "opsPerSec": 69186,
           "wireBytes": 39681
         }
       ]
@@ -213,30 +224,30 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 1977,
-          "opsPerSec": 505829,
+          "nsPerOp": 1850,
+          "opsPerSec": 540526,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 3652,
-          "opsPerSec": 273833
+          "nsPerOp": 3482,
+          "opsPerSec": 287169
         },
         {
           "name": "prost (Protobuf)",
-          "nsPerOp": 4182,
-          "opsPerSec": 239104
+          "nsPerOp": 4059,
+          "opsPerSec": 246395
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 6520,
-          "opsPerSec": 153369
+          "nsPerOp": 6527,
+          "opsPerSec": 153217
         },
         {
           "name": "serde_json",
-          "nsPerOp": 15237,
-          "opsPerSec": 65632
+          "nsPerOp": 15315,
+          "opsPerSec": 65294
         }
       ]
     }

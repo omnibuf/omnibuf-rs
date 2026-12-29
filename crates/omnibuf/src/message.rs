@@ -10,13 +10,14 @@ use crate::wire::{
     MAX_FIELD_NUMBER, MAX_NESTING_DEPTH, WIRE_ARRAY, WIRE_BOOL_FALSE, WIRE_BOOL_TRUE, WIRE_BYTES,
     WIRE_EXTENDED, WIRE_FIXED32, WIRE_FIXED64, WIRE_FLOAT32, WIRE_FLOAT64, WIRE_MAP, WIRE_SFIXED32,
     WIRE_SFIXED64, WIRE_SINT, WIRE_STRING, WIRE_SUB_MSG, WIRE_UINT, append_bytes_elem, append_tag,
-    append_varint, backpatch_container_len, backpatch_container_len_4b, backpatch_container_len_9b,
-    backpatch_container_len_fast, bytes_to_owned_utf8, bytes_to_owned_vec, cold_parse_err,
-    container_len_width, copy_bytes_fast, decode_varint, decode_zigzag, encode_zigzag,
-    fast_skip_value, grow_capacity, parse_array_header, parse_array_header_typed, parse_map_header,
-    put_varint_raw, read_container_slice, read_container_slice_opt, read_len_slice,
-    read_len_slice_opt, read_str_slice, read_varint_at, read_varint_at_opt, varint_len,
-    write_bool_tagged, write_bytes_tagged, write_fixed_tagged, write_varint_tagged,
+    append_varint, assign_raw_bytes, assign_raw_utf8, backpatch_container_len,
+    backpatch_container_len_4b, backpatch_container_len_9b, backpatch_container_len_fast,
+    bytes_to_owned_utf8, bytes_to_owned_vec, cold_parse_err, container_len_width, copy_bytes_fast,
+    decode_varint, decode_zigzag, encode_zigzag, fast_skip_value, grow_capacity, is_valid_utf8,
+    parse_array_header, parse_array_header_typed, parse_map_header, put_varint_raw,
+    read_container_slice, read_container_slice_opt, read_len_slice, read_len_slice_opt,
+    read_str_slice, read_varint_at, read_varint_at_opt, varint_len, write_bool_tagged,
+    write_bytes_tagged, write_fixed_tagged, write_varint_tagged,
 };
 
 static ACTIVE_BUDGET_GUARDS: AtomicUsize = AtomicUsize::new(0);
@@ -438,6 +439,27 @@ pub trait Message: Default + Sized + 'static {
         min.saturating_add((min >> 6).clamp(64, 512))
     }
 
+    /// Returns a guaranteed upper bound on the encoded byte length of `self` when the message
+    /// supports single-cursor raw-pointer encoding (`<= 16_383`), or `usize::MAX` otherwise.
+    #[doc(hidden)]
+    #[inline]
+    fn __omnibuf_max_wire_size(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Encodes `self` directly to `ptr` with a single raw-pointer cursor and no capacity checks,
+    /// returning the advanced pointer.
+    ///
+    /// # Safety
+    /// Caller must ensure `self.__omnibuf_max_wire_size() <= 16_383` and that `ptr` is valid
+    /// for writes of at least `self.__omnibuf_max_wire_size() + 8` bytes.
+    #[doc(hidden)]
+    #[inline]
+    unsafe fn __omnibuf_encode_raw(&self, ptr: *mut u8, deterministic: bool) -> *mut u8 {
+        let _ = (ptr, deterministic);
+        unreachable!("__omnibuf_encode_raw called without __omnibuf_max_wire_size override")
+    }
+
     /// Encodes `self` into a newly allocated `Vec<u8>`.
     #[inline]
     fn encode_omnibuf(&self) -> Result<Vec<u8>> {
@@ -472,6 +494,25 @@ pub trait Message: Default + Sized + 'static {
     /// Encodes `self` into a newly allocated `Vec<u8>` using explicit [`EncodeOptions`].
     #[inline]
     fn encode_omnibuf_with_options(&self, opts: EncodeOptions) -> Result<Vec<u8>> {
+        if !opts.self_describing {
+            let max_sz = self.__omnibuf_max_wire_size();
+            if max_sz <= 16_383 {
+                let mut dst = Vec::with_capacity(max_sz + 8);
+                // SAFETY: `max_sz <= 16_383`, `dst` has capacity >= `max_sz + 8`, and
+                // `__omnibuf_encode_raw` initializes every byte in `start..end`.
+                unsafe {
+                    let start = dst.as_mut_ptr();
+                    let end = self.__omnibuf_encode_raw(start, opts.deterministic);
+                    dst.set_len(end.offset_from(start) as usize);
+                }
+                return Ok(dst);
+            }
+            if max_sz < usize::MAX {
+                let mut dst = Vec::with_capacity(max_sz.saturating_add(32));
+                self.encode_omnibuf_append(&mut dst, opts.deterministic)?;
+                return Ok(dst);
+            }
+        }
         let extra = if opts.self_describing { 256 } else { 16 };
         let cap = self.encoded_size_hint().saturating_add(extra);
         let mut dst = Vec::with_capacity(cap);
@@ -1166,7 +1207,7 @@ pub mod codec {
                 } else {
                     self.ptr.add(put_varint_raw(self.ptr, blen as u64))
                 };
-                core::ptr::copy_nonoverlapping(b.as_ptr(), dst_ptr, blen);
+                copy_bytes_fast(b.as_ptr(), dst_ptr, blen);
                 self.ptr = dst_ptr.add(blen);
             }
         }
@@ -1253,6 +1294,503 @@ pub mod codec {
             val: &::buffa::EnumValue<E>,
         ) {
             self.write_sint(field_num, i64::from(val.to_i32()));
+        }
+    }
+
+    // ========================================================================
+    // Single-Cursor Unchecked Raw-Pointer Encode Helpers (Small Messages <= 16 KiB)
+    // ========================================================================
+
+    /// Writes a field tag `(field_num << 4) | wt` directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has at least `varint_len(tag) + 8` writable bytes.
+    #[inline(always)]
+    unsafe fn raw_write_tag(ptr: *mut u8, field_num: u32, wt: u8) -> *mut u8 {
+        let tag = (u64::from(field_num) << 4) | u64::from(wt & 0x0F);
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            if tag <= 127 {
+                *ptr = ((tag as u8) << 1) | 1;
+                ptr.add(1)
+            } else if tag <= 16_383 {
+                let u = ((tag as u16) << 2) | 2;
+                core::ptr::write_unaligned(ptr.cast::<u16>(), u.to_le());
+                ptr.add(2)
+            } else if tag <= 536_870_911 {
+                let u = ((tag as u32) << 3) | 4;
+                core::ptr::write_unaligned(ptr.cast::<u32>(), u.to_le());
+                ptr.add(4)
+            } else {
+                *ptr = 0;
+                core::ptr::write_unaligned(ptr.add(1).cast::<u64>(), tag.to_le());
+                ptr.add(9)
+            }
+        }
+    }
+
+    /// Writes a zero-payload boolean field tag directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has sufficient writable capacity for the encoded tag.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_bool(ptr: *mut u8, field_num: u32, v: bool) -> *mut u8 {
+        let tf = (u64::from(field_num) << 4) | u64::from(WIRE_BOOL_FALSE);
+        let tt = (u64::from(field_num) << 4) | u64::from(WIRE_BOOL_TRUE);
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            if tt <= 127 {
+                *ptr = (((tf as u8) << 1) | 1) | (u8::from(v) << 1);
+                ptr.add(1)
+            } else if tt <= 16_383 {
+                let u = if v {
+                    ((tt as u16) << 2) | 2
+                } else {
+                    ((tf as u16) << 2) | 2
+                };
+                core::ptr::write_unaligned(ptr.cast::<u16>(), u.to_le());
+                ptr.add(2)
+            } else {
+                raw_write_tag(
+                    ptr,
+                    field_num,
+                    if v { WIRE_BOOL_TRUE } else { WIRE_BOOL_FALSE },
+                )
+            }
+        }
+    }
+
+    /// Writes a `WireUint` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has at least `tag_width + 9` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_uint(ptr: *mut u8, field_num: u32, v: u64) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            let p = raw_write_tag(ptr, field_num, WIRE_UINT);
+            p.add(put_varint_raw(p, v))
+        }
+    }
+
+    /// Writes a `WireSint` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has at least `tag_width + 9` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_sint(ptr: *mut u8, field_num: u32, v: i64) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            let p = raw_write_tag(ptr, field_num, WIRE_SINT);
+            p.add(put_varint_raw(p, encode_zigzag(v)))
+        }
+    }
+
+    /// Writes a `WireFixed32` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has at least `tag_width + 4` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_fixed32(ptr: *mut u8, field_num: u32, v: u32) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            let p = raw_write_tag(ptr, field_num, WIRE_FIXED32);
+            core::ptr::write_unaligned(p.cast::<u32>(), v.to_le());
+            p.add(4)
+        }
+    }
+
+    /// Writes a `WireFixed64` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has at least `tag_width + 8` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_fixed64(ptr: *mut u8, field_num: u32, v: u64) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            let p = raw_write_tag(ptr, field_num, WIRE_FIXED64);
+            core::ptr::write_unaligned(p.cast::<u64>(), v.to_le());
+            p.add(8)
+        }
+    }
+
+    /// Writes a `WireSfixed32` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has at least `tag_width + 4` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_sfixed32(ptr: *mut u8, field_num: u32, v: i32) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            let p = raw_write_tag(ptr, field_num, WIRE_SFIXED32);
+            core::ptr::write_unaligned(p.cast::<u32>(), (v as u32).to_le());
+            p.add(4)
+        }
+    }
+
+    /// Writes a `WireSfixed64` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has at least `tag_width + 8` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_sfixed64(ptr: *mut u8, field_num: u32, v: i64) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            let p = raw_write_tag(ptr, field_num, WIRE_SFIXED64);
+            core::ptr::write_unaligned(p.cast::<u64>(), (v as u64).to_le());
+            p.add(8)
+        }
+    }
+
+    /// Writes a `WireFloat32` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has at least `tag_width + 4` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_float32(ptr: *mut u8, field_num: u32, v: f32) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            let p = raw_write_tag(ptr, field_num, WIRE_FLOAT32);
+            core::ptr::write_unaligned(p.cast::<u32>(), v.to_bits().to_le());
+            p.add(4)
+        }
+    }
+
+    /// Writes a `WireFloat64` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` has at least `tag_width + 8` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_float64(ptr: *mut u8, field_num: u32, v: f64) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr`.
+        unsafe {
+            let p = raw_write_tag(ptr, field_num, WIRE_FLOAT64);
+            core::ptr::write_unaligned(p.cast::<u64>(), v.to_bits().to_le());
+            p.add(8)
+        }
+    }
+
+    /// Writes a `WireString` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `s.len() <= 16_383` and `ptr` has at least `tag_width + 9 + s.len()` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_string(ptr: *mut u8, field_num: u32, s: &str) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes and disjointness.
+        unsafe { raw_write_bytes_with_wt(ptr, field_num, WIRE_STRING, s.as_bytes()) }
+    }
+
+    /// Writes a `WireBytes` field directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure `b.len() <= 16_383` and `ptr` has at least `tag_width + 9 + b.len()` writable bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_bytes(ptr: *mut u8, field_num: u32, b: &[u8]) -> *mut u8 {
+        // SAFETY: Caller guarantees sufficient writable bytes and disjointness.
+        unsafe { raw_write_bytes_with_wt(ptr, field_num, WIRE_BYTES, b) }
+    }
+
+    #[inline(always)]
+    unsafe fn raw_write_bytes_with_wt(ptr: *mut u8, field_num: u32, wt: u8, b: &[u8]) -> *mut u8 {
+        let n = b.len();
+        // SAFETY: Caller guarantees sufficient writable bytes at `ptr` and disjoint `b`.
+        unsafe {
+            let mut p = raw_write_tag(ptr, field_num, wt);
+            if n <= 127 {
+                *p = ((n as u8) << 1) | 1;
+                p = p.add(1);
+            } else {
+                p = p.add(put_varint_raw(p, n as u64));
+            }
+            copy_bytes_fast(b.as_ptr(), p, n);
+            p.add(n)
+        }
+    }
+
+    /// Writes a `WireArray(WireString)` field directly at `ptr` with a 2-byte inline backpatch.
+    ///
+    /// # Safety
+    /// Caller must ensure total encoded array body is `<= 16_383` and `ptr` has sufficient capacity + 8 slack bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_string_vec(ptr: *mut u8, field_num: u32, items: &[String]) -> *mut u8 {
+        let count = items.len();
+        // SAFETY: Caller guarantees body <= 16_383 and sufficient writable bytes at `ptr`.
+        unsafe {
+            let len_ptr = raw_write_tag(ptr, field_num, WIRE_ARRAY);
+            let mut p = len_ptr.add(2);
+            *p = WIRE_STRING;
+            p = p.add(1);
+            if count <= 127 {
+                *p = ((count as u8) << 1) | 1;
+                p = p.add(1);
+            } else {
+                p = p.add(put_varint_raw(p, count as u64));
+            }
+            for s in items {
+                let b = s.as_bytes();
+                let n = b.len();
+                if n <= 127 {
+                    *p = ((n as u8) << 1) | 1;
+                    p = p.add(1);
+                } else {
+                    p = p.add(put_varint_raw(p, n as u64));
+                }
+                copy_bytes_fast(b.as_ptr(), p, n);
+                p = p.add(n);
+            }
+            let sub_len = p.offset_from(len_ptr.add(2)) as usize;
+            let hdr = ((sub_len as u16) << 2) | 2;
+            core::ptr::write_unaligned(len_ptr.cast::<u16>(), hdr.to_le());
+            p
+        }
+    }
+
+    /// Writes a `WireArray(WireBytes)` field directly at `ptr` with a 2-byte inline backpatch.
+    ///
+    /// # Safety
+    /// Caller must ensure total encoded array body is `<= 16_383` and `ptr` has sufficient capacity + 8 slack bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_bytes_vec(ptr: *mut u8, field_num: u32, items: &[Vec<u8>]) -> *mut u8 {
+        let count = items.len();
+        // SAFETY: Caller guarantees body <= 16_383 and sufficient writable bytes at `ptr`.
+        unsafe {
+            let len_ptr = raw_write_tag(ptr, field_num, WIRE_ARRAY);
+            let mut p = len_ptr.add(2);
+            *p = WIRE_BYTES;
+            p = p.add(1);
+            if count <= 127 {
+                *p = ((count as u8) << 1) | 1;
+                p = p.add(1);
+            } else {
+                p = p.add(put_varint_raw(p, count as u64));
+            }
+            for b in items {
+                let n = b.len();
+                if n <= 127 {
+                    *p = ((n as u8) << 1) | 1;
+                    p = p.add(1);
+                } else {
+                    p = p.add(put_varint_raw(p, n as u64));
+                }
+                copy_bytes_fast(b.as_ptr(), p, n);
+                p = p.add(n);
+            }
+            let sub_len = p.offset_from(len_ptr.add(2)) as usize;
+            let hdr = ((sub_len as u16) << 2) | 2;
+            core::ptr::write_unaligned(len_ptr.cast::<u16>(), hdr.to_le());
+            p
+        }
+    }
+
+    /// Writes a `WireArray` of varint elements directly at `ptr` with a 2-byte inline backpatch.
+    ///
+    /// # Safety
+    /// Caller must ensure total encoded array body is `<= 16_383` and `ptr` has sufficient capacity + 8 slack bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_varint_vec<T, F>(
+        ptr: *mut u8,
+        field_num: u32,
+        elem_wt: u8,
+        items: &[T],
+        mut to_u64: F,
+    ) -> *mut u8
+    where
+        F: FnMut(&T) -> u64,
+    {
+        let count = items.len();
+        // SAFETY: Caller guarantees body <= 16_383 and sufficient writable bytes + 8 slack bytes.
+        unsafe {
+            let len_ptr = raw_write_tag(ptr, field_num, WIRE_ARRAY);
+            let mut p = len_ptr.add(2);
+            *p = elem_wt;
+            p = p.add(1);
+            if count <= 127 {
+                *p = ((count as u8) << 1) | 1;
+                p = p.add(1);
+            } else {
+                p = p.add(put_varint_raw(p, count as u64));
+            }
+            for item in items {
+                p = p.add(put_varint_raw(p, to_u64(item)));
+            }
+            let sub_len = p.offset_from(len_ptr.add(2)) as usize;
+            let hdr = ((sub_len as u16) << 2) | 2;
+            core::ptr::write_unaligned(len_ptr.cast::<u16>(), hdr.to_le());
+            p
+        }
+    }
+
+    /// Writes a `WireArray` of fixed-width little-endian elements directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure total encoded array body is `<= 16_383` and `ptr` has sufficient capacity + 8 slack bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_le_fixed_vec<T: Copy>(
+        ptr: *mut u8,
+        field_num: u32,
+        elem_wt: u8,
+        items: &[T],
+    ) -> *mut u8 {
+        let count = items.len();
+        let payload_bytes = core::mem::size_of_val(items);
+        // SAFETY: Caller guarantees body <= 16_383 and sufficient writable bytes + 8 slack bytes.
+        unsafe {
+            let len_ptr = raw_write_tag(ptr, field_num, WIRE_ARRAY);
+            let mut p = len_ptr.add(2);
+            *p = elem_wt;
+            p = p.add(1);
+            if count <= 127 {
+                *p = ((count as u8) << 1) | 1;
+                p = p.add(1);
+            } else {
+                p = p.add(put_varint_raw(p, count as u64));
+            }
+            if payload_bytes > 0 {
+                #[cfg(target_endian = "little")]
+                {
+                    copy_bytes_fast(items.as_ptr().cast::<u8>(), p, payload_bytes);
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    let elem_size = core::mem::size_of::<T>();
+                    let src = items.as_ptr().cast::<u8>();
+                    for i in 0..count {
+                        let e_src = src.add(i * elem_size);
+                        let e_dst = p.add(i * elem_size);
+                        for b in 0..elem_size {
+                            *e_dst.add(b) = *e_src.add(elem_size - 1 - b);
+                        }
+                    }
+                }
+                p = p.add(payload_bytes);
+            }
+            let sub_len = p.offset_from(len_ptr.add(2)) as usize;
+            let hdr = ((sub_len as u16) << 2) | 2;
+            core::ptr::write_unaligned(len_ptr.cast::<u16>(), hdr.to_le());
+            p
+        }
+    }
+
+    /// Writes a `WireSubMsg` field directly at `ptr` with a 2-byte inline backpatch.
+    ///
+    /// # Safety
+    /// Caller must ensure `msg.__omnibuf_max_wire_size() <= 16_383` and `ptr` has sufficient capacity + 8 slack bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_sub_msg<M: Message>(
+        ptr: *mut u8,
+        field_num: u32,
+        msg: &M,
+        deterministic: bool,
+    ) -> *mut u8 {
+        // SAFETY: Caller guarantees `msg.__omnibuf_max_wire_size() <= 16_383` and sufficient capacity.
+        unsafe {
+            let len_ptr = raw_write_tag(ptr, field_num, WIRE_SUB_MSG);
+            let body_start = len_ptr.add(2);
+            let body_end = msg.__omnibuf_encode_raw(body_start, deterministic);
+            let sub_len = body_end.offset_from(body_start) as usize;
+            let hdr = ((sub_len as u16) << 2) | 2;
+            core::ptr::write_unaligned(len_ptr.cast::<u16>(), hdr.to_le());
+            body_end
+        }
+    }
+
+    /// Writes a `WireArray(WireSubMsg)` field directly at `ptr` with 2-byte inline backpatches.
+    ///
+    /// # Safety
+    /// Caller must ensure total encoded array body is `<= 16_383` and `ptr` has sufficient capacity + 8 slack bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_sub_msg_vec<M: Message>(
+        ptr: *mut u8,
+        field_num: u32,
+        items: &[M],
+        deterministic: bool,
+    ) -> *mut u8 {
+        let count = items.len();
+        // SAFETY: Caller guarantees body <= 16_383 and each item's max_wire_size <= 16_383.
+        unsafe {
+            let len_ptr = raw_write_tag(ptr, field_num, WIRE_ARRAY);
+            let mut p = len_ptr.add(2);
+            *p = WIRE_SUB_MSG;
+            p = p.add(1);
+            if count <= 127 {
+                *p = ((count as u8) << 1) | 1;
+                p = p.add(1);
+            } else {
+                p = p.add(put_varint_raw(p, count as u64));
+            }
+            for item in items {
+                let elem_len_ptr = p;
+                let elem_start = p.add(2);
+                let elem_end = item.__omnibuf_encode_raw(elem_start, deterministic);
+                let elem_len = elem_end.offset_from(elem_start) as usize;
+                let ehdr = ((elem_len as u16) << 2) | 2;
+                core::ptr::write_unaligned(elem_len_ptr.cast::<u16>(), ehdr.to_le());
+                p = elem_end;
+            }
+            let sub_len = p.offset_from(len_ptr.add(2)) as usize;
+            let hdr = ((sub_len as u16) << 2) | 2;
+            core::ptr::write_unaligned(len_ptr.cast::<u16>(), hdr.to_le());
+            p
+        }
+    }
+
+    /// Writes a `WireArray(WireSubMsg)` of boxed messages directly at `ptr`.
+    ///
+    /// # Safety
+    /// Caller must ensure total encoded array body is `<= 16_383` and `ptr` has sufficient capacity + 8 slack bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn raw_write_box_sub_msg_vec<M: Message>(
+        ptr: *mut u8,
+        field_num: u32,
+        items: &[Box<M>],
+        deterministic: bool,
+    ) -> *mut u8 {
+        let count = items.len();
+        // SAFETY: Caller guarantees body <= 16_383 and each item's max_wire_size <= 16_383.
+        unsafe {
+            let len_ptr = raw_write_tag(ptr, field_num, WIRE_ARRAY);
+            let mut p = len_ptr.add(2);
+            *p = WIRE_SUB_MSG;
+            p = p.add(1);
+            if count <= 127 {
+                *p = ((count as u8) << 1) | 1;
+                p = p.add(1);
+            } else {
+                p = p.add(put_varint_raw(p, count as u64));
+            }
+            for item in items {
+                let elem_len_ptr = p;
+                let elem_start = p.add(2);
+                let elem_end = item
+                    .as_ref()
+                    .__omnibuf_encode_raw(elem_start, deterministic);
+                let elem_len = elem_end.offset_from(elem_start) as usize;
+                let ehdr = ((elem_len as u16) << 2) | 2;
+                core::ptr::write_unaligned(elem_len_ptr.cast::<u16>(), ehdr.to_le());
+                p = elem_end;
+            }
+            let sub_len = p.offset_from(len_ptr.add(2)) as usize;
+            let hdr = ((sub_len as u16) << 2) | 2;
+            core::ptr::write_unaligned(len_ptr.cast::<u16>(), hdr.to_le());
+            p
         }
     }
 
@@ -1645,16 +2183,6 @@ pub mod codec {
         Ok(next_pos)
     }
 
-    #[inline(never)]
-    fn decode_existing_sub_msg<M: Message>(
-        msg: &mut M,
-        sub_bytes: &[u8],
-        depth: usize,
-        merge: bool,
-    ) -> Result<()> {
-        msg.decode_omnibuf_at_depth(sub_bytes, depth, merge)
-    }
-
     #[inline(always)]
     pub fn read_opt_sub_msg_field<M: Message>(
         slot: &mut Option<M>,
@@ -1666,12 +2194,14 @@ pub mod codec {
         let (sub_bytes, next_pos) = read_container_slice(data, pos, 0)?;
         match slot {
             None => {
-                let mut msg = M::default();
-                msg.decode_omnibuf_at_depth(sub_bytes, depth + 1, true)?;
-                *slot = Some(msg);
+                let msg = slot.insert(M::default());
+                if let Err(err) = msg.decode_omnibuf_at_depth(sub_bytes, depth + 1, true) {
+                    *slot = None;
+                    return Err(err);
+                }
             }
             Some(msg) => {
-                decode_existing_sub_msg(msg, sub_bytes, depth + 1, merge)?;
+                msg.decode_omnibuf_at_depth(sub_bytes, depth + 1, merge)?;
             }
         }
         Ok(next_pos)
@@ -2556,27 +3086,45 @@ pub mod codec {
         let ptr = items.as_mut_ptr();
         let mut i = 0usize;
         let body_len = body.len();
-        while i < count {
-            if count - i >= 8 && body_len - p >= 8 && (body[p] & 1) != 0 {
-                // SAFETY: `items` reserved space for `base + count` elements and `body` is disjoint.
-                let k = unsafe {
-                    crate::simd::decode_1b_varints_u32_raw(&body[p..], ptr.add(base + i), count - i)
-                };
-                if k > 0 {
-                    p += k;
-                    i += k;
-                    continue;
+        if count >= 8 {
+            while i < count {
+                if count - i >= 8 && body_len - p >= 8 && (body[p] & 1) != 0 {
+                    // SAFETY: `items` reserved space for `base + count` elements and `body` is disjoint.
+                    let k = unsafe {
+                        crate::simd::decode_1b_varints_u32_raw(
+                            &body[p..],
+                            ptr.add(base + i),
+                            count - i,
+                        )
+                    };
+                    if k > 0 {
+                        p += k;
+                        i += k;
+                        continue;
+                    }
                 }
+                let Some((v, next_p)) = read_varint_at_opt(body, p) else {
+                    return Err(cold_parse_err("truncated or invalid varint"));
+                };
+                // SAFETY: `items` reserved space for `base + count` elements; `u32` is `Copy`.
+                unsafe {
+                    ptr.add(base + i).write(v as u32);
+                }
+                p = next_p;
+                i += 1;
             }
-            let Some((v, next_p)) = read_varint_at_opt(body, p) else {
-                return Err(cold_parse_err("truncated or invalid varint"));
-            };
-            // SAFETY: `items` reserved space for `base + count` elements; `u32` is `Copy`.
-            unsafe {
-                ptr.add(base + i).write(v as u32);
+        } else {
+            while i < count {
+                let Some((v, next_p)) = read_varint_at_opt(body, p) else {
+                    return Err(cold_parse_err("truncated or invalid varint"));
+                };
+                // SAFETY: `items` reserved space for `base + count` elements; `u32` is `Copy`.
+                unsafe {
+                    ptr.add(base + i).write(v as u32);
+                }
+                p = next_p;
+                i += 1;
             }
-            p = next_p;
-            i += 1;
         }
         if p != body.len() {
             return Err(cold_parse_err("WireArray trailing bytes"));
@@ -2637,7 +3185,8 @@ pub mod codec {
         Ok(next_pos)
     }
 
-    /// Decodes a `WireArray(WireString)` directly into `Vec<String>` with zero closure overhead.
+    /// Decodes a `WireArray(WireString)` directly into `Vec<String>` with zero closure overhead,
+    /// reusing existing `String` heap allocations in place when `reset == true`.
     #[inline(always)]
     pub fn read_string_vec_field(
         items: &mut Vec<String>,
@@ -2650,15 +3199,128 @@ pub mod codec {
             return Err(Error::DepthLimitExceeded(depth + 1));
         }
         let (body, next_pos) = read_container_slice(data, pos, 2)?;
-        if reset {
-            items.clear();
-        }
         let (count, mut p) = parse_array_header_typed(body, WIRE_STRING)
             .ok_or_else(|| cold_parse_err("invalid WireArray(WireString) header"))?;
         super::charge_typed_alloc(count.saturating_mul(core::mem::size_of::<String>()))?;
         if count > 4096 {
+            if reset {
+                items.clear();
+            }
             read_scalar_vec_large(items, body, p, count, read_elem_string)?;
             return Ok(next_pos);
+        }
+        let body_len = body.len();
+        let body_ptr = body.as_ptr();
+        let ascii_bulk = count >= 2 && body_len - p >= 16 && crate::simd::is_ascii_simd(&body[p..]);
+
+        if reset && !items.is_empty() {
+            let old_len = items.len();
+            let reuse_count = old_len.min(count);
+            for slot in items.iter_mut().take(reuse_count) {
+                let (raw, next_p) = if p < body_len {
+                    // SAFETY: `p < body_len`.
+                    let b0 = unsafe { *body_ptr.add(p) };
+                    if (b0 & 1) != 0 {
+                        let slen = usize::from(b0 >> 1);
+                        let start = p + 1;
+                        if slen <= body_len - start {
+                            // SAFETY: `start + slen <= body_len`.
+                            (
+                                unsafe { core::slice::from_raw_parts(body_ptr.add(start), slen) },
+                                start + slen,
+                            )
+                        } else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        }
+                    } else {
+                        let Some(pair) = read_len_slice_opt(body, p, 0) else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        };
+                        pair
+                    }
+                } else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                if ascii_bulk && slot.capacity() >= raw.len() {
+                    // SAFETY: `ascii_bulk` verified every byte in `raw` is ASCII (`< 0x80`),
+                    // `slot.capacity() >= raw.len()`, and `raw` is disjoint from `slot`.
+                    unsafe {
+                        let vec = slot.as_mut_vec();
+                        copy_bytes_fast(raw.as_ptr(), vec.as_mut_ptr(), raw.len());
+                        vec.set_len(raw.len());
+                    }
+                } else if ascii_bulk {
+                    // SAFETY: `ascii_bulk` verified every byte in `raw` is ASCII (`< 0x80`).
+                    let s = unsafe { core::str::from_utf8_unchecked(raw) };
+                    slot.clear();
+                    slot.push_str(s);
+                } else {
+                    assign_raw_utf8(slot, raw)?;
+                }
+                p = next_p;
+            }
+            if count <= old_len {
+                if p != body_len {
+                    return Err(cold_parse_err("WireArray trailing bytes"));
+                }
+                items.truncate(count);
+                return Ok(next_pos);
+            }
+            if items.capacity() < count {
+                items.reserve(grow_capacity(items.capacity(), count) - old_len);
+            }
+            let mut guard = SetLenOnDrop {
+                vec: items,
+                len: old_len,
+            };
+            let ptr = guard.vec.as_mut_ptr();
+            for _ in old_len..count {
+                let (raw, next_p) = if p < body_len {
+                    // SAFETY: `p < body_len`.
+                    let b0 = unsafe { *body_ptr.add(p) };
+                    if (b0 & 1) != 0 {
+                        let slen = usize::from(b0 >> 1);
+                        let start = p + 1;
+                        if slen <= body_len - start {
+                            // SAFETY: `start + slen <= body_len`.
+                            (
+                                unsafe { core::slice::from_raw_parts(body_ptr.add(start), slen) },
+                                start + slen,
+                            )
+                        } else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        }
+                    } else {
+                        let Some(pair) = read_len_slice_opt(body, p, 0) else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        };
+                        pair
+                    }
+                } else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                let s = if ascii_bulk {
+                    // SAFETY: `is_ascii_simd` verified every byte is ASCII (`< 0x80`).
+                    unsafe { String::from_utf8_unchecked(bytes_to_owned_vec(raw)) }
+                } else {
+                    bytes_to_owned_utf8(raw)?
+                };
+                // SAFETY: `items` reserved space for at least `count` elements.
+                unsafe {
+                    ptr.add(guard.len).write(s);
+                }
+                guard.len += 1;
+                p = next_p;
+            }
+            drop(guard);
+            if p != body_len {
+                return Err(cold_parse_err("WireArray trailing bytes"));
+            }
+            return Ok(next_pos);
+        }
+
+        if reset {
+            items.clear();
         }
         let base = items.len();
         let total = base.saturating_add(count);
@@ -2670,9 +3332,6 @@ pub mod codec {
             len: base,
         };
         let ptr = guard.vec.as_mut_ptr();
-        let body_len = body.len();
-        let body_ptr = body.as_ptr();
-        let ascii_bulk = count >= 4 && body_len - p >= 32 && crate::simd::is_ascii_simd(&body[p..]);
         for _ in 0..count {
             let (raw, next_p) = if p < body_len {
                 // SAFETY: `p < body_len`.
@@ -2718,7 +3377,8 @@ pub mod codec {
         Ok(next_pos)
     }
 
-    /// Decodes a `WireArray(WireBytes)` directly into `Vec<Vec<u8>>` with zero closure overhead.
+    /// Decodes a `WireArray(WireBytes)` directly into `Vec<Vec<u8>>` with zero closure overhead,
+    /// reusing existing `Vec<u8>` heap allocations in place when `reset == true`.
     #[inline(always)]
     pub fn read_bytes_vec_field(
         items: &mut Vec<Vec<u8>>,
@@ -2731,15 +3391,104 @@ pub mod codec {
             return Err(Error::DepthLimitExceeded(depth + 1));
         }
         let (body, next_pos) = read_container_slice(data, pos, 2)?;
-        if reset {
-            items.clear();
-        }
         let (count, mut p) = parse_array_header_typed(body, WIRE_BYTES)
             .ok_or_else(|| cold_parse_err("invalid WireArray(WireBytes) header"))?;
         super::charge_typed_alloc(count.saturating_mul(core::mem::size_of::<Vec<u8>>()))?;
         if count > 4096 {
+            if reset {
+                items.clear();
+            }
             read_scalar_vec_large(items, body, p, count, read_elem_bytes)?;
             return Ok(next_pos);
+        }
+        let body_len = body.len();
+        let body_ptr = body.as_ptr();
+        if reset && !items.is_empty() {
+            let old_len = items.len();
+            let reuse_count = old_len.min(count);
+            for slot in items.iter_mut().take(reuse_count) {
+                let (raw, next_p) = if p < body_len {
+                    // SAFETY: `p < body_len`.
+                    let b0 = unsafe { *body_ptr.add(p) };
+                    if (b0 & 1) != 0 {
+                        let blen = usize::from(b0 >> 1);
+                        let start = p + 1;
+                        if blen <= body_len - start {
+                            // SAFETY: `start + blen <= body_len`.
+                            (
+                                unsafe { core::slice::from_raw_parts(body_ptr.add(start), blen) },
+                                start + blen,
+                            )
+                        } else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        }
+                    } else {
+                        let Some(pair) = read_len_slice_opt(body, p, 0) else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        };
+                        pair
+                    }
+                } else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                assign_raw_bytes(slot, raw);
+                p = next_p;
+            }
+            if count <= old_len {
+                if p != body_len {
+                    return Err(cold_parse_err("WireArray trailing bytes"));
+                }
+                items.truncate(count);
+                return Ok(next_pos);
+            }
+            if items.capacity() < count {
+                items.reserve(grow_capacity(items.capacity(), count) - old_len);
+            }
+            let mut guard = SetLenOnDrop {
+                vec: items,
+                len: old_len,
+            };
+            let ptr = guard.vec.as_mut_ptr();
+            for _ in old_len..count {
+                let (raw, next_p) = if p < body_len {
+                    // SAFETY: `p < body_len`.
+                    let b0 = unsafe { *body_ptr.add(p) };
+                    if (b0 & 1) != 0 {
+                        let blen = usize::from(b0 >> 1);
+                        let start = p + 1;
+                        if blen <= body_len - start {
+                            // SAFETY: `start + blen <= body_len`.
+                            (
+                                unsafe { core::slice::from_raw_parts(body_ptr.add(start), blen) },
+                                start + blen,
+                            )
+                        } else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        }
+                    } else {
+                        let Some(pair) = read_len_slice_opt(body, p, 0) else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        };
+                        pair
+                    }
+                } else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                // SAFETY: `items` reserved space for at least `count` elements.
+                unsafe {
+                    ptr.add(guard.len).write(bytes_to_owned_vec(raw));
+                }
+                guard.len += 1;
+                p = next_p;
+            }
+            drop(guard);
+            if p != body_len {
+                return Err(cold_parse_err("WireArray trailing bytes"));
+            }
+            return Ok(next_pos);
+        }
+        if reset {
+            items.clear();
         }
         let base = items.len();
         let total = base.saturating_add(count);
@@ -2751,8 +3500,6 @@ pub mod codec {
             len: base,
         };
         let ptr = guard.vec.as_mut_ptr();
-        let body_len = body.len();
-        let body_ptr = body.as_ptr();
         for _ in 0..count {
             let (raw, next_p) = if p < body_len {
                 // SAFETY: `p < body_len`.
@@ -3027,7 +3774,7 @@ pub mod codec {
         Ok(())
     }
 
-    /// Decodes `WireArray(WireSubMsg)` into `Vec<M>`.
+    /// Decodes `WireArray(WireSubMsg)` into `Vec<M>`, reusing existing elements in place when `reset == true`.
     #[inline(always)]
     pub fn read_sub_msg_vec_field<M: Message>(
         items: &mut Vec<M>,
@@ -3040,12 +3787,12 @@ pub mod codec {
             return Err(Error::DepthLimitExceeded(depth + 1));
         }
         let (body, next_pos) = read_container_slice(data, pos, 2)?;
-        if reset {
-            items.clear();
-        }
         let (count, mut p) = parse_array_header_typed(body, WIRE_SUB_MSG)
             .ok_or_else(|| cold_parse_err("invalid WireArray(WireSubMsg) header"))?;
         if count == 0 {
+            if reset {
+                items.clear();
+            }
             if p != body.len() {
                 return Err(cold_parse_err("WireArray(WireSubMsg) trailing bytes"));
             }
@@ -3053,8 +3800,58 @@ pub mod codec {
         }
         super::charge_typed_alloc(count.saturating_mul(core::mem::size_of::<M>()))?;
         if count > 4096 {
+            if reset {
+                items.clear();
+            }
             read_sub_msg_vec_large(items, body, p, count, depth)?;
             return Ok(next_pos);
+        }
+        if reset && !items.is_empty() {
+            let old_len = items.len();
+            let reuse_count = old_len.min(count);
+            for elem in items.iter_mut().take(reuse_count) {
+                let Some((elem_bytes, next_p)) = read_container_slice_opt(body, p, 0) else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                elem.decode_omnibuf_at_depth(elem_bytes, depth + 2, false)?;
+                p = next_p;
+            }
+            if count <= old_len {
+                if p != body.len() {
+                    return Err(cold_parse_err("WireArray(WireSubMsg) trailing bytes"));
+                }
+                items.truncate(count);
+                return Ok(next_pos);
+            }
+            if items.capacity() < count {
+                items.reserve(grow_capacity(items.capacity(), count) - old_len);
+            }
+            let mut guard = SetLenOnDrop {
+                vec: items,
+                len: old_len,
+            };
+            let ptr = guard.vec.as_mut_ptr();
+            for _ in old_len..count {
+                let Some((elem_bytes, next_p)) = read_container_slice_opt(body, p, 0) else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                let mut elem = M::default();
+                elem.decode_omnibuf_at_depth(elem_bytes, depth + 2, true)?;
+                // SAFETY: `items` reserved space for at least `count` elements.
+                unsafe {
+                    ptr.add(guard.len).write(elem);
+                }
+                guard.len += 1;
+                p = next_p;
+            }
+            drop(guard);
+            if p != body.len() {
+                return Err(cold_parse_err("WireArray(WireSubMsg) trailing bytes"));
+            }
+            return Ok(next_pos);
+        }
+        if reset {
+            items.clear();
         }
         let base = items.len();
         let total = base.saturating_add(count);
@@ -3425,7 +4222,7 @@ pub mod codec {
         read_len_slice(body, p, 0)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_opt_sub_msg_borrowed_field<'de, M: DecodeBorrowed<'de>>(
         slot: &mut Option<M>,
         data: &'de [u8],
@@ -3437,9 +4234,11 @@ pub mod codec {
         match slot {
             Some(msg) => msg.decode_omnibuf_borrowed_at_depth(sub_bytes, depth + 1, merge)?,
             None => {
-                let mut msg = M::default();
-                msg.decode_omnibuf_borrowed_at_depth(sub_bytes, depth + 1, true)?;
-                *slot = Some(msg);
+                let msg = slot.insert(M::default());
+                if let Err(err) = msg.decode_omnibuf_borrowed_at_depth(sub_bytes, depth + 1, true) {
+                    *slot = None;
+                    return Err(err);
+                }
             }
         }
         Ok(next_pos)
@@ -3522,9 +4321,10 @@ pub mod codec {
         Ok(next_pos)
     }
 
-    #[inline]
-    pub fn read_sub_msg_borrowed_vec_field<'de, M: DecodeBorrowed<'de>>(
-        items: &mut Vec<M>,
+    /// Decodes a `WireArray(WireString)` directly into `Vec<&'de str>` with bulk ASCII validation.
+    #[inline(always)]
+    pub fn read_str_borrowed_vec_field<'de>(
+        items: &mut Vec<&'de str>,
         data: &'de [u8],
         pos: usize,
         depth: usize,
@@ -3537,25 +4337,274 @@ pub mod codec {
         if reset {
             items.clear();
         }
-        let (elem_wt, count, mut p) =
-            parse_array_header(body).ok_or_else(|| cold_parse_err("invalid WireArray header"))?;
-        if elem_wt != WIRE_SUB_MSG {
-            return Err(cold_parse_err("expected WireArray(WireSubMsg)"));
-        }
-        super::charge_typed_alloc(count.saturating_mul(core::mem::size_of::<M>()))?;
+        let (count, mut p) = parse_array_header_typed(body, WIRE_STRING)
+            .ok_or_else(|| cold_parse_err("invalid WireArray(WireString) header"))?;
+        super::charge_typed_alloc(count.saturating_mul(core::mem::size_of::<&'de str>()))?;
         let base = items.len();
         let cap_add = count.min(4096);
         let total = base.saturating_add(cap_add);
         if items.capacity() < total {
             items.reserve(grow_capacity(items.capacity(), total) - base);
         }
+        let body_len = body.len();
+        let body_ptr = body.as_ptr();
+        let ascii_bulk = count >= 2 && body_len - p >= 16 && crate::simd::is_ascii_simd(&body[p..]);
+        if count <= 4096 {
+            let mut guard = SetLenOnDrop {
+                vec: items,
+                len: base,
+            };
+            let ptr = guard.vec.as_mut_ptr();
+            for _ in 0..count {
+                let (raw, next_p) = if p < body_len {
+                    // SAFETY: `p < body_len`.
+                    let b0 = unsafe { *body_ptr.add(p) };
+                    if (b0 & 1) != 0 {
+                        let slen = usize::from(b0 >> 1);
+                        let start = p + 1;
+                        if slen <= body_len - start {
+                            // SAFETY: `start + slen <= body_len`.
+                            (
+                                unsafe { core::slice::from_raw_parts(body_ptr.add(start), slen) },
+                                start + slen,
+                            )
+                        } else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        }
+                    } else {
+                        let Some(pair) = read_len_slice_opt(body, p, 0) else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        };
+                        pair
+                    }
+                } else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                let s = if ascii_bulk {
+                    // SAFETY: `is_ascii_simd` verified every byte in `raw` is ASCII (`< 0x80`).
+                    unsafe { core::str::from_utf8_unchecked(raw) }
+                } else if is_valid_utf8(raw) {
+                    // SAFETY: `is_valid_utf8(raw)` verified valid UTF-8.
+                    unsafe { core::str::from_utf8_unchecked(raw) }
+                } else {
+                    return Err(Error::InvalidUtf8);
+                };
+                // SAFETY: `items` reserved space for at least `base + count` elements.
+                unsafe {
+                    ptr.add(guard.len).write(s);
+                }
+                guard.len += 1;
+                p = next_p;
+            }
+            drop(guard);
+        } else {
+            for _ in 0..count {
+                let (s, next_p) = read_str_slice(body, p)?;
+                items.push(s);
+                p = next_p;
+            }
+        }
+        if p != body_len {
+            return Err(cold_parse_err("WireArray trailing bytes"));
+        }
+        Ok(next_pos)
+    }
+
+    /// Decodes a `WireArray(WireBytes)` directly into `Vec<&'de [u8]>`.
+    #[inline(always)]
+    pub fn read_bytes_borrowed_vec_field<'de>(
+        items: &mut Vec<&'de [u8]>,
+        data: &'de [u8],
+        pos: usize,
+        depth: usize,
+        reset: bool,
+    ) -> Result<usize> {
+        if depth + 1 > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(depth + 1));
+        }
+        let (body, next_pos) = read_container_slice(data, pos, 2)?;
+        if reset {
+            items.clear();
+        }
+        let (count, mut p) = parse_array_header_typed(body, WIRE_BYTES)
+            .ok_or_else(|| cold_parse_err("invalid WireArray(WireBytes) header"))?;
+        super::charge_typed_alloc(count.saturating_mul(core::mem::size_of::<&'de [u8]>()))?;
+        let base = items.len();
+        let cap_add = count.min(4096);
+        let total = base.saturating_add(cap_add);
+        if items.capacity() < total {
+            items.reserve(grow_capacity(items.capacity(), total) - base);
+        }
+        let body_len = body.len();
+        let body_ptr = body.as_ptr();
+        if count <= 4096 {
+            let mut guard = SetLenOnDrop {
+                vec: items,
+                len: base,
+            };
+            let ptr = guard.vec.as_mut_ptr();
+            for _ in 0..count {
+                let (raw, next_p) = if p < body_len {
+                    // SAFETY: `p < body_len`.
+                    let b0 = unsafe { *body_ptr.add(p) };
+                    if (b0 & 1) != 0 {
+                        let blen = usize::from(b0 >> 1);
+                        let start = p + 1;
+                        if blen <= body_len - start {
+                            // SAFETY: `start + blen <= body_len`.
+                            (
+                                unsafe { core::slice::from_raw_parts(body_ptr.add(start), blen) },
+                                start + blen,
+                            )
+                        } else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        }
+                    } else {
+                        let Some(pair) = read_len_slice_opt(body, p, 0) else {
+                            return Err(cold_parse_err("invalid container byteLen"));
+                        };
+                        pair
+                    }
+                } else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                // SAFETY: `items` reserved space for at least `base + count` elements.
+                unsafe {
+                    ptr.add(guard.len).write(raw);
+                }
+                guard.len += 1;
+                p = next_p;
+            }
+            drop(guard);
+        } else {
+            for _ in 0..count {
+                let (raw, next_p) = read_len_slice(body, p, 0)?;
+                items.push(raw);
+                p = next_p;
+            }
+        }
+        if p != body_len {
+            return Err(cold_parse_err("WireArray trailing bytes"));
+        }
+        Ok(next_pos)
+    }
+
+    #[inline(always)]
+    pub fn read_sub_msg_borrowed_vec_field<'de, M: DecodeBorrowed<'de>>(
+        items: &mut Vec<M>,
+        data: &'de [u8],
+        pos: usize,
+        depth: usize,
+        reset: bool,
+    ) -> Result<usize> {
+        if depth + 1 > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(depth + 1));
+        }
+        let (body, next_pos) = read_container_slice(data, pos, 2)?;
+        let (count, mut p) = parse_array_header_typed(body, WIRE_SUB_MSG)
+            .ok_or_else(|| cold_parse_err("invalid WireArray(WireSubMsg) header"))?;
+        if count == 0 {
+            if reset {
+                items.clear();
+            }
+            if p != body.len() {
+                return Err(cold_parse_err("WireArray(WireSubMsg) trailing bytes"));
+            }
+            return Ok(next_pos);
+        }
+        super::charge_typed_alloc(count.saturating_mul(core::mem::size_of::<M>()))?;
+        if count > 4096 {
+            if reset {
+                items.clear();
+            }
+            let base = items.len();
+            let total = base.saturating_add(4096);
+            if items.capacity() < total {
+                items.reserve(grow_capacity(items.capacity(), total) - base);
+            }
+            for _ in 0..count {
+                let (elem_bytes, next_p) = read_container_slice(body, p, 0)?;
+                let mut elem = M::default();
+                elem.decode_omnibuf_borrowed_at_depth(elem_bytes, depth + 2, true)?;
+                items.push(elem);
+                p = next_p;
+            }
+            if p != body.len() {
+                return Err(cold_parse_err("WireArray(WireSubMsg) trailing bytes"));
+            }
+            return Ok(next_pos);
+        }
+        if reset && !items.is_empty() {
+            let old_len = items.len();
+            let reuse_count = old_len.min(count);
+            for elem in items.iter_mut().take(reuse_count) {
+                let Some((elem_bytes, next_p)) = read_container_slice_opt(body, p, 0) else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                elem.decode_omnibuf_borrowed_at_depth(elem_bytes, depth + 2, false)?;
+                p = next_p;
+            }
+            if count <= old_len {
+                if p != body.len() {
+                    return Err(cold_parse_err("WireArray(WireSubMsg) trailing bytes"));
+                }
+                items.truncate(count);
+                return Ok(next_pos);
+            }
+            if items.capacity() < count {
+                items.reserve(grow_capacity(items.capacity(), count) - old_len);
+            }
+            let mut guard = SetLenOnDrop {
+                vec: items,
+                len: old_len,
+            };
+            let ptr = guard.vec.as_mut_ptr();
+            for _ in old_len..count {
+                let Some((elem_bytes, next_p)) = read_container_slice_opt(body, p, 0) else {
+                    return Err(cold_parse_err("invalid container byteLen"));
+                };
+                let mut elem = M::default();
+                elem.decode_omnibuf_borrowed_at_depth(elem_bytes, depth + 2, true)?;
+                // SAFETY: `items` reserved space for at least `count` elements.
+                unsafe {
+                    ptr.add(guard.len).write(elem);
+                }
+                guard.len += 1;
+                p = next_p;
+            }
+            drop(guard);
+            if p != body.len() {
+                return Err(cold_parse_err("WireArray(WireSubMsg) trailing bytes"));
+            }
+            return Ok(next_pos);
+        }
+        if reset {
+            items.clear();
+        }
+        let base = items.len();
+        let total = base.saturating_add(count);
+        if items.capacity() < total {
+            items.reserve(grow_capacity(items.capacity(), total) - base);
+        }
+        let mut guard = SetLenOnDrop {
+            vec: items,
+            len: base,
+        };
+        let ptr = guard.vec.as_mut_ptr();
         for _ in 0..count {
-            let (elem_bytes, next_p) = read_container_slice(body, p, 0)?;
+            let Some((elem_bytes, next_p)) = read_container_slice_opt(body, p, 0) else {
+                return Err(cold_parse_err("invalid container byteLen"));
+            };
             let mut elem = M::default();
             elem.decode_omnibuf_borrowed_at_depth(elem_bytes, depth + 2, true)?;
-            items.push(elem);
+            // SAFETY: `items` reserved space for at least `base + count` elements.
+            unsafe {
+                ptr.add(guard.len).write(elem);
+            }
+            guard.len += 1;
             p = next_p;
         }
+        drop(guard);
         if p != body.len() {
             return Err(cold_parse_err("WireArray(WireSubMsg) trailing bytes"));
         }

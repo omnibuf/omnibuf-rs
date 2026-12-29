@@ -21,7 +21,22 @@ pub struct Editions2026Child {
 impl Editions2026Child {
     #[inline]
     pub fn marshal_omnibuf(&self) -> ::std::vec::Vec<u8> {
-        let cap = <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128);
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let mut dst = ::std::vec::Vec::with_capacity(max_sz + 8);
+            // SAFETY: `max_sz <= 16_383` guarantees 2-byte container headers and `dst` has >= `max_sz + 8` writable bytes.
+            unsafe {
+                let start = dst.as_mut_ptr();
+                let end = <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, true);
+                dst.set_len(end.offset_from(start) as usize);
+            }
+            return dst;
+        }
+        let cap = if max_sz < usize::MAX {
+            max_sz.saturating_add(32)
+        } else {
+            <Self as ::omnibuf::Message>::encoded_size_hint(self).max(128)
+        };
         let mut dst = ::std::vec::Vec::with_capacity(cap);
         self.marshal_omnibuf_append(&mut dst);
         dst
@@ -36,9 +51,51 @@ impl Editions2026Child {
     pub fn unmarshal_omnibuf(&mut self, data: &[u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::Message>::decode_omnibuf(self, data)
     }
+
+    #[inline]
+    pub fn has_id(&self) -> bool {
+        self.id.is_some()
+    }
+    #[inline]
+    pub fn get_id(&self) -> i32 {
+        self.id.unwrap_or(0i32)
+    }
+
+    #[inline]
+    pub fn has_note(&self) -> bool {
+        self.note.is_some()
+    }
+    #[inline]
+    pub fn get_note(&self) -> &str {
+        self.note.as_deref().unwrap_or("")
+    }
 }
 
 impl ::omnibuf::Message for Editions2026Child {
+    #[inline(always)]
+    fn __omnibuf_max_wire_size(&self) -> usize {
+        let mut __sz = 10usize;
+        if let ::core::option::Option::Some(ref __v) = self.note {
+            __sz = __sz.saturating_add(3usize).saturating_add(__v.len());
+        }
+        __sz
+    }
+
+    #[inline(always)]
+    unsafe fn __omnibuf_encode_raw(&self, mut ptr: *mut u8, deterministic: bool) -> *mut u8 {
+        let _ = deterministic;
+        // SAFETY: Caller guarantees `__omnibuf_max_wire_size(self) <= 16_383` and `ptr` has >= `max_wire_size + 8` writable bytes.
+        unsafe {
+            if let ::core::option::Option::Some(ref v) = self.id {
+                ptr = ::omnibuf::codec::raw_write_sint(ptr, 1, i64::from(*v));
+            }
+            if let ::core::option::Option::Some(ref v) = self.note {
+                ptr = ::omnibuf::codec::raw_write_string(ptr, 2, v.as_str());
+            }
+        }
+        ptr
+    }
+
     #[inline]
     fn encode_omnibuf_append(
         &self,
@@ -46,6 +103,21 @@ impl ::omnibuf::Message for Editions2026Child {
         deterministic: bool,
     ) -> ::omnibuf::Result<()> {
         let _ = deterministic;
+        let max_sz = <Self as ::omnibuf::Message>::__omnibuf_max_wire_size(self);
+        if max_sz <= 16_383 {
+            let len = dst.len();
+            if dst.capacity() - len < max_sz + 8 {
+                dst.reserve(max_sz + 8);
+            }
+            // SAFETY: `max_sz <= 16_383` and `dst` has at least `max_sz + 8` writable bytes at `len`.
+            unsafe {
+                let start = dst.as_mut_ptr().add(len);
+                let end =
+                    <Self as ::omnibuf::Message>::__omnibuf_encode_raw(self, start, deterministic);
+                dst.set_len(len + end.offset_from(start) as usize);
+            }
+            return ::core::result::Result::Ok(());
+        }
         {
             let __max = (20usize)
                 .checked_add(self.note.as_ref().map_or(0usize, |__v| __v.len()))
@@ -73,14 +145,15 @@ impl ::omnibuf::Message for Editions2026Child {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf();
-        }
         if dec.consume_tag1(35) {
             self.id = ::core::option::Option::Some(dec.read_sint()? as i32);
+        } else if !merge && self.id.is_some() {
+            self.id = ::core::option::Option::None;
         }
         if dec.consume_tag1(85) {
             self.note = ::core::option::Option::Some(dec.read_str()?.to_owned());
+        } else if !merge && self.note.is_some() {
+            self.note = ::core::option::Option::None;
         }
         if dec.is_empty() {
             return ::core::result::Result::Ok(());
@@ -173,10 +246,28 @@ impl<'a> Editions2026ChildBorrowed<'a> {
     pub fn unmarshal_omnibuf(&mut self, data: &'a [u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)
     }
+
+    #[inline]
+    pub fn has_id(&self) -> bool {
+        self.id.is_some()
+    }
+    #[inline]
+    pub fn get_id(&self) -> i32 {
+        self.id.unwrap_or(0i32)
+    }
+
+    #[inline]
+    pub fn has_note(&self) -> bool {
+        self.note.is_some()
+    }
+    #[inline]
+    pub fn get_note(&self) -> &'a str {
+        self.note.unwrap_or("")
+    }
 }
 
 impl<'a> ::omnibuf::DecodeBorrowed<'a> for Editions2026ChildBorrowed<'a> {
-    #[inline]
+    #[inline(always)]
     fn decode_omnibuf_borrowed_at_depth(
         &mut self,
         data: &'a [u8],
@@ -184,21 +275,44 @@ impl<'a> ::omnibuf::DecodeBorrowed<'a> for Editions2026ChildBorrowed<'a> {
         merge: bool,
     ) -> ::omnibuf::Result<()> {
         let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
-        if !merge {
-            self.clear_omnibuf_borrowed();
+        if dec.consume_tag1(35) {
+            self.id = ::core::option::Option::Some(dec.read_sint()? as i32);
+        } else if !merge && self.id.is_some() {
+            self.id = ::core::option::Option::None;
         }
-        while let ::core::option::Option::Some((fnum, wt)) = dec.next_tag()? {
-            match fnum {
-                1 if wt == 1 => {
-                    self.id = ::core::option::Option::Some(dec.read_sint()? as i32);
+        if dec.consume_tag1(85) {
+            self.note = ::core::option::Option::Some(dec.read_str()?);
+        } else if !merge && self.note.is_some() {
+            self.note = ::core::option::Option::None;
+        }
+        if dec.is_empty() {
+            return ::core::result::Result::Ok(());
+        }
+        #[cold]
+        #[inline(never)]
+        fn decode_slow<'a>(
+            this: &mut Editions2026ChildBorrowed<'a>,
+            data: &'a [u8],
+            pos: usize,
+            depth: usize,
+        ) -> ::omnibuf::Result<()> {
+            let _ = depth;
+            let mut dec = ::omnibuf::Decoder::with_depth(data, depth)?;
+            dec.set_position(pos);
+            while let ::core::option::Option::Some(raw_tag) = dec.next_raw_tag()? {
+                match raw_tag {
+                    17 => {
+                        this.id = ::core::option::Option::Some(dec.read_sint()? as i32);
+                    }
+                    42 => {
+                        this.note = ::core::option::Option::Some(dec.read_str()?);
+                    }
+                    _ => dec.skip_unknown((raw_tag >> 4) as u32, (raw_tag & 0x0F) as u8)?,
                 }
-                2 if wt == 10 => {
-                    self.note = ::core::option::Option::Some(dec.read_str()?);
-                }
-                _ => dec.skip_unknown(fnum, wt)?,
             }
+            ::core::result::Result::Ok(())
         }
-        ::core::result::Result::Ok(())
+        decode_slow(self, dec.data(), dec.position(), depth)
     }
 }
 
@@ -297,9 +411,9 @@ impl<'a> OpaqueEditions2026Child<'a> {
                 .dirty_state
                 .as_deref()
                 .and_then(|d| d.f_id)
-                .unwrap_or_default();
+                .unwrap_or(0i32);
         }
-        self.dir.read_sint(&self.raw, 1).unwrap_or(0) as i32
+        self.dir.read_sint(&self.raw, 1).map_or(0i32, |v| v as i32)
     }
     #[inline]
     pub fn set_id(&mut self, v: ::core::option::Option<i32>) {
@@ -446,6 +560,70 @@ impl TestEditions2026 {
     #[inline]
     pub fn unmarshal_omnibuf(&mut self, data: &[u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::Message>::decode_omnibuf(self, data)
+    }
+
+    #[inline]
+    pub fn has_explicit_int(&self) -> bool {
+        self.explicit_int.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_int(&self) -> i32 {
+        self.explicit_int.unwrap_or(0i32)
+    }
+
+    #[inline]
+    pub fn has_explicit_bool(&self) -> bool {
+        self.explicit_bool.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_bool(&self) -> bool {
+        self.explicit_bool.unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn has_explicit_string(&self) -> bool {
+        self.explicit_string.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_string(&self) -> &str {
+        self.explicit_string.as_deref().unwrap_or("")
+    }
+
+    #[inline]
+    pub fn has_explicit_bytes(&self) -> bool {
+        self.explicit_bytes.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_bytes(&self) -> &[u8] {
+        self.explicit_bytes.as_deref().unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn has_explicit_double(&self) -> bool {
+        self.explicit_double.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_double(&self) -> f64 {
+        self.explicit_double.unwrap_or(0.0_f64)
+    }
+
+    #[inline]
+    pub fn has_status(&self) -> bool {
+        self.status.is_some()
+    }
+    #[inline]
+    pub fn get_status(&self) -> i32 {
+        self.status.unwrap_or(0i32)
+    }
+
+    #[inline]
+    pub fn get_implicit_count(&self) -> i32 {
+        self.implicit_count
+    }
+
+    #[inline]
+    pub fn get_implicit_flag(&self) -> bool {
+        self.implicit_flag
     }
 
     fn __omnibuf_base_schema_meta() -> ::omnibuf::SchemaMeta {
@@ -1014,6 +1192,70 @@ impl<'a> TestEditions2026Borrowed<'a> {
     #[inline]
     pub fn unmarshal_omnibuf(&mut self, data: &'a [u8]) -> ::omnibuf::Result<()> {
         <Self as ::omnibuf::DecodeBorrowed<'a>>::decode_omnibuf_borrowed(self, data)
+    }
+
+    #[inline]
+    pub fn has_explicit_int(&self) -> bool {
+        self.explicit_int.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_int(&self) -> i32 {
+        self.explicit_int.unwrap_or(0i32)
+    }
+
+    #[inline]
+    pub fn has_explicit_bool(&self) -> bool {
+        self.explicit_bool.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_bool(&self) -> bool {
+        self.explicit_bool.unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn has_explicit_string(&self) -> bool {
+        self.explicit_string.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_string(&self) -> &'a str {
+        self.explicit_string.unwrap_or("")
+    }
+
+    #[inline]
+    pub fn has_explicit_bytes(&self) -> bool {
+        self.explicit_bytes.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_bytes(&self) -> &'a [u8] {
+        self.explicit_bytes.unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn has_explicit_double(&self) -> bool {
+        self.explicit_double.is_some()
+    }
+    #[inline]
+    pub fn get_explicit_double(&self) -> f64 {
+        self.explicit_double.unwrap_or(0.0_f64)
+    }
+
+    #[inline]
+    pub fn has_status(&self) -> bool {
+        self.status.is_some()
+    }
+    #[inline]
+    pub fn get_status(&self) -> i32 {
+        self.status.unwrap_or(0i32)
+    }
+
+    #[inline]
+    pub fn get_implicit_count(&self) -> i32 {
+        self.implicit_count
+    }
+
+    #[inline]
+    pub fn get_implicit_flag(&self) -> bool {
+        self.implicit_flag
     }
 }
 

@@ -369,3 +369,114 @@ fn write_varint_vec_field_does_not_over_reserve_capacity() {
         dst.len()
     );
 }
+
+#[derive(Clone, Debug, Default, PartialEq, OmniBuf)]
+struct DeriveReuseNeighbor {
+    #[omnibuf(id = 1)]
+    peer_asn: u32,
+    #[omnibuf(id = 2)]
+    router: String,
+    #[omnibuf(id = 3)]
+    latency_us: u32,
+    #[omnibuf(id = 4)]
+    established: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, OmniBuf)]
+struct DeriveReusePacket {
+    #[omnibuf(id = 1)]
+    asn: u32,
+    #[omnibuf(id = 2)]
+    router_id: String,
+    #[omnibuf(id = 7)]
+    tags: Vec<String>,
+    #[omnibuf(id = 8)]
+    prefixes: Vec<u32>,
+    #[omnibuf(id = 10)]
+    neighbors: Vec<DeriveReuseNeighbor>,
+}
+
+#[test]
+fn decode_into_reuses_buffers_and_handles_shrink_grow_and_sparse() {
+    let full = DeriveReusePacket {
+        asn: 64_512,
+        router_id: "edge-rtr-fra01.core.backbone.net".to_owned(),
+        tags: vec![
+            "tier1-primary".to_owned(),
+            "ebgp-v4".to_owned(),
+            "eu-central".to_owned(),
+        ],
+        prefixes: vec![10, 20, 30, 40],
+        neighbors: vec![
+            DeriveReuseNeighbor {
+                peer_asn: 3356,
+                router: "ae0.fra1.level3.net".to_owned(),
+                latency_us: 850,
+                established: true,
+            },
+            DeriveReuseNeighbor {
+                peer_asn: 1299,
+                router: "ffm-b5-link.telia.net".to_owned(),
+                latency_us: 920,
+                established: false,
+            },
+        ],
+    };
+    let full_bytes = omnibuf::to_vec(&full).unwrap();
+
+    let mut reused = DeriveReusePacket::default();
+    omnibuf::decode_into(&full_bytes, &mut reused).unwrap();
+    assert_eq!(reused, full);
+
+    let rid_ptr = reused.router_id.as_ptr();
+    let tag0_ptr = reused.tags[0].as_ptr();
+    let nb0_ptr = reused.neighbors[0].router.as_ptr();
+
+    // Decoding the exact same packet into `reused` preserves every inner String allocation.
+    omnibuf::decode_into(&full_bytes, &mut reused).unwrap();
+    assert_eq!(reused, full);
+    assert_eq!(reused.router_id.as_ptr(), rid_ptr);
+    assert_eq!(reused.tags[0].as_ptr(), tag0_ptr);
+    assert_eq!(reused.neighbors[0].router.as_ptr(), nb0_ptr);
+
+    // Decoding a smaller packet truncates arrays and reuses surviving inner Strings.
+    let smaller = DeriveReusePacket {
+        asn: 1,
+        router_id: "short".to_owned(),
+        tags: vec!["t1".to_owned()],
+        prefixes: vec![99],
+        neighbors: vec![DeriveReuseNeighbor {
+            peer_asn: 174,
+            router: "r0".to_owned(),
+            latency_us: 100,
+            established: true,
+        }],
+    };
+    let smaller_bytes = omnibuf::to_vec(&smaller).unwrap();
+    omnibuf::decode_into(&smaller_bytes, &mut reused).unwrap();
+    assert_eq!(reused, smaller);
+    assert_eq!(reused.router_id.as_ptr(), rid_ptr);
+    assert_eq!(reused.tags[0].as_ptr(), tag0_ptr);
+    assert_eq!(reused.neighbors[0].router.as_ptr(), nb0_ptr);
+
+    // Decoding a larger packet grows cleanly from the reused elements.
+    omnibuf::decode_into(&full_bytes, &mut reused).unwrap();
+    assert_eq!(reused, full);
+
+    // Decoding an empty buffer clears all fields cleanly.
+    omnibuf::decode_into(&[], &mut reused).unwrap();
+    assert_eq!(reused, DeriveReusePacket::default());
+
+    // Concatenated duplicate arrays still append properly after in-place reset on the first chunk.
+    let mut enc = Encoder::default();
+    enc.write_string_arr(7, &["first", "second"]);
+    enc.write_string_arr(7, &["third"]);
+    let frag = enc.into_vec();
+    omnibuf::decode_into(&full_bytes, &mut reused).unwrap();
+    omnibuf::decode_into(&frag, &mut reused).unwrap();
+    assert_eq!(reused.asn, 0);
+    assert!(reused.router_id.is_empty());
+    assert_eq!(reused.tags, vec!["first", "second", "third"]);
+    assert!(reused.prefixes.is_empty());
+    assert!(reused.neighbors.is_empty());
+}
