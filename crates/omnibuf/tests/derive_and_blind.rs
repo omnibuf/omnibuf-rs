@@ -1117,6 +1117,7 @@ struct DepthTreeNode {
     primary: Option<Box<DepthTreeNode>>,
     #[omnibuf(id = 5, name = "children")]
     children: Vec<DepthTreeNode>,
+    #[allow(clippy::vec_box)]
     #[omnibuf(id = 6, name = "branches")]
     branches: Vec<Box<DepthTreeNode>>,
     #[omnibuf(id = 7, name = "labels")]
