@@ -13,8 +13,11 @@ name = "omnibuf-bench"
 path = "src/main.rs"
 
 [dependencies]
+apache-avro.workspace = true
 buffa.workspace = true
 buffa-descriptor.workspace = true
+capnp.workspace = true
+flatbuffers.workspace = true
 omnibuf.workspace = true
 prost.workspace = true
 rmp-serde.workspace = true

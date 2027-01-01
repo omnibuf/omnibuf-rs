@@ -10,6 +10,10 @@ use omnibuf::OmniBuf;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 
+mod avro_codec;
+mod capnp_codec;
+mod flatbuffers_codec;
+
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/omnibuf/bench/peer_omnibuf.rs"));
 }
@@ -24,57 +28,57 @@ mod buffa_gen {
 use buffa_gen::omnibuf::bench as buffa_pb;
 
 #[derive(Clone, Debug, Default, PartialEq, OmniBuf, Serialize, Deserialize)]
-struct DeriveLocation {
+pub(crate) struct DeriveLocation {
     #[omnibuf(id = 1)]
-    region: String,
+    pub(crate) region: String,
     #[omnibuf(id = 2)]
-    datacenter: String,
+    pub(crate) datacenter: String,
     #[omnibuf(id = 3)]
-    city: String,
+    pub(crate) city: String,
     #[omnibuf(id = 4)]
-    rack: u32,
+    pub(crate) rack: u32,
     #[omnibuf(id = 5)]
-    latitude: f32,
+    pub(crate) latitude: f32,
     #[omnibuf(id = 6)]
-    longitude: f32,
+    pub(crate) longitude: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OmniBuf, Serialize, Deserialize)]
-struct DeriveNeighbor {
+pub(crate) struct DeriveNeighbor {
     #[omnibuf(id = 1)]
-    peer_asn: u32,
+    pub(crate) peer_asn: u32,
     #[omnibuf(id = 2)]
-    router: String,
+    pub(crate) router: String,
     #[omnibuf(id = 3)]
-    latency_us: u32,
+    pub(crate) latency_us: u32,
     #[omnibuf(id = 4)]
-    established: bool,
+    pub(crate) established: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OmniBuf, Serialize, Deserialize)]
-struct DerivePeerUpdate {
+pub(crate) struct DerivePeerUpdate {
     #[omnibuf(id = 1)]
-    asn: u32,
+    pub(crate) asn: u32,
     #[omnibuf(id = 2)]
-    router_id: String,
+    pub(crate) router_id: String,
     #[omnibuf(id = 3)]
-    active: bool,
+    pub(crate) active: bool,
     #[omnibuf(id = 4)]
-    uptime_sec: u64,
+    pub(crate) uptime_sec: u64,
     #[omnibuf(id = 5, wire = "sint")]
-    rssi_dbm: i32,
+    pub(crate) rssi_dbm: i32,
     #[omnibuf(id = 6)]
-    cpu_load: f64,
+    pub(crate) cpu_load: f64,
     #[omnibuf(id = 7)]
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
     #[omnibuf(id = 8)]
-    prefixes: Vec<u32>,
+    pub(crate) prefixes: Vec<u32>,
     #[omnibuf(id = 9)]
-    location: Option<DeriveLocation>,
+    pub(crate) location: Option<DeriveLocation>,
     #[omnibuf(id = 10)]
-    neighbors: Vec<DeriveNeighbor>,
+    pub(crate) neighbors: Vec<DeriveNeighbor>,
     #[omnibuf(id = 11)]
-    sequence: u64,
+    pub(crate) sequence: u64,
 }
 
 #[derive(Serialize)]
@@ -706,6 +710,9 @@ fn main() {
     let derive_msg = sample_derive();
     let buffa_msg = sample_buffa();
     let prost_msg = sample_prost();
+    let avro_schema = avro_codec::parse_schema();
+    let avro_codec = avro_codec::AvroCodec::new(&avro_schema);
+    let avro_msg = avro_codec::PeerUpdate::from(&derive_msg);
 
     let omnibuf_bytes = gen_msg.marshal_omnibuf();
     let derive_bytes = omnibuf::to_vec(&derive_msg).expect("derive encode failed");
@@ -714,7 +721,24 @@ fn main() {
     let msgpack_bytes = rmp_serde::to_vec_named(&derive_msg).expect("msgpack encode failed");
     let json_bytes = serde_json::to_vec(&derive_msg).expect("json encode failed");
 
-    // Canonical wire-size and round-trip assertions matching Go and TypeScript suites
+    let mut fb_builder = flatbuffers::FlatBufferBuilder::with_capacity(1024);
+    let mut fb_neigh_offs = Vec::with_capacity(32);
+    let mut fb_tag_offs = Vec::with_capacity(16);
+    let fb_bytes = flatbuffers_codec::encode_peer(
+        &mut fb_builder,
+        &derive_msg,
+        &mut fb_neigh_offs,
+        &mut fb_tag_offs,
+    )
+    .to_vec();
+
+    let capnp_words = capnp_codec::encode_peer_aligned(&derive_msg, 128);
+    let capnp_bytes = capnp::Word::words_to_bytes(&capnp_words);
+
+    let mut avro_bytes = Vec::with_capacity(512);
+    avro_codec.encode_into(&avro_msg, &mut avro_bytes);
+
+    // Canonical wire-size and round-trip assertions matching Go and Java suites
     assert_eq!(
         omnibuf_bytes.len(),
         366,
@@ -744,6 +768,21 @@ fn main() {
         buffa_bytes, prost_bytes,
         "buffa and prost Protobuf wire output must match byte-for-byte"
     );
+    assert_eq!(
+        fb_bytes.len(),
+        600,
+        "FlatBuffers SamplePeerUpdate wire size must be 600 bytes"
+    );
+    assert_eq!(
+        capnp_bytes.len(),
+        560,
+        "Cap'n Proto SamplePeerUpdate wire size must be 560 bytes"
+    );
+    assert_eq!(
+        avro_bytes.len(),
+        309,
+        "Avro (Raw Binary) SamplePeerUpdate wire size must be 309 bytes (positive array block counts)"
+    );
 
     let mut check_gen = generated::PeerUpdate::default();
     check_gen
@@ -770,12 +809,29 @@ fn main() {
         serde_json::from_slice(&json_bytes).expect("json decode failed");
     assert_eq!(check_json, derive_msg);
 
+    let check_avro = avro_codec.decode(&avro_bytes);
+    assert_eq!(check_avro, avro_msg);
+
     let expected_checksum = checksum_generated(&check_gen);
     assert_eq!(checksum_derive(&check_derive), expected_checksum);
     assert_eq!(checksum_buffa(&check_buffa), expected_checksum);
     assert_eq!(checksum_prost(&check_prost), expected_checksum);
     assert_eq!(checksum_derive(&check_mp), expected_checksum);
     assert_eq!(checksum_derive(&check_json), expected_checksum);
+    assert_eq!(
+        flatbuffers_codec::decode_checksum(&fb_bytes).expect("FlatBuffers decode failed"),
+        expected_checksum
+    );
+    assert_eq!(
+        capnp_codec::decode_checksum(capnp_bytes).expect("Cap'n Proto decode failed"),
+        expected_checksum
+    );
+    assert_eq!(avro_codec::checksum(&check_avro), expected_checksum);
+
+    assert_eq!(flatbuffers_codec::lookup_city(&fb_bytes), Some("Frankfurt"));
+    capnp_codec::with_lookup_city(capnp_bytes, |city| assert_eq!(city, "Frankfurt"))
+        .expect("Cap'n Proto lookup failed");
+    assert_eq!(avro_codec.lookup_city(&avro_bytes), "Frankfurt");
 
     let check_op = generated::OpaquePeerUpdate::new(&omnibuf_bytes);
     assert_eq!(check_op.get_location().get_city(), "Frankfurt");
@@ -830,8 +886,25 @@ fn main() {
         rmp_serde::to_vec_named(&derive_shift).expect("msgpack shift encode failed");
     let json_shift_bytes = serde_json::to_vec(&derive_shift).expect("json shift encode failed");
 
+    let mut fb_shift_builder = flatbuffers::FlatBufferBuilder::with_capacity(65_536);
+    let fb_shift_bytes = flatbuffers_codec::encode_peer(
+        &mut fb_shift_builder,
+        &derive_shift,
+        &mut fb_neigh_offs,
+        &mut fb_tag_offs,
+    )
+    .to_vec();
+    let capnp_shift_words = capnp_codec::encode_peer_aligned(&derive_shift, 8_192);
+    let capnp_shift_bytes = capnp::Word::words_to_bytes(&capnp_shift_words);
+    let avro_shift_msg = avro_codec::PeerUpdate::from(&derive_shift);
+    let mut avro_shift_bytes = Vec::with_capacity(40_960);
+    avro_codec.encode_into(&avro_shift_msg, &mut avro_shift_bytes);
+
     assert_eq!(gen_shift_bytes, derive_shift_bytes);
     assert_eq!(buffa_shift_bytes, prost_shift_bytes);
+    assert_eq!(fb_shift_bytes.len(), 39_488);
+    assert_eq!(capnp_shift_bytes.len(), 39_448);
+    assert_eq!(avro_shift_bytes.len(), 39_191);
     let mut verify_shift = generated::PeerUpdate::default();
     verify_shift
         .unmarshal_omnibuf(&gen_shift_bytes)
@@ -872,6 +945,19 @@ fn main() {
     let routing_json_bytes =
         serde_json::to_vec(&routing_derive).expect("routing json encode failed");
 
+    let routing_fb_bytes = flatbuffers_codec::encode_peer(
+        &mut fb_shift_builder,
+        &routing_derive,
+        &mut fb_neigh_offs,
+        &mut fb_tag_offs,
+    )
+    .to_vec();
+    let routing_capnp_words = capnp_codec::encode_peer_aligned(&routing_derive, 1_024);
+    let routing_capnp_bytes = capnp::Word::words_to_bytes(&routing_capnp_words);
+    let routing_avro_msg = avro_codec::PeerUpdate::from(&routing_derive);
+    let mut routing_avro_bytes = Vec::with_capacity(2_048);
+    avro_codec.encode_into(&routing_avro_msg, &mut routing_avro_bytes);
+
     let grown_dc = "d".repeat(20_480);
     let grown_dc_str = grown_dc.as_str();
 
@@ -905,6 +991,12 @@ fn main() {
     println!("Runtime: {runtime} | Platform: {platform}/{arch} | CPU: {cpu}");
 
     // 1. Full Message Encode Speed
+    let mut capnp_scratch = capnp::Word::allocate_zeroed_vec(128);
+    let mut capnp_alloc = capnp::message::SingleSegmentAllocator::new(
+        capnp::Word::words_to_bytes_mut(&mut capnp_scratch),
+    );
+    let mut capnp_out = Vec::with_capacity(1024);
+    let mut avro_out = Vec::with_capacity(512);
     let mut encode_results = vec![
         measure(
             "OmniBuf (Generated)",
@@ -944,6 +1036,29 @@ fn main() {
             || {
                 let out = prost::Message::encode_to_vec(black_box(&prost_msg));
                 black_box(out);
+            },
+        ),
+        measure("FlatBuffers", Some(fb_bytes.len()), false, false, || {
+            let out = flatbuffers_codec::encode_peer(
+                &mut fb_builder,
+                black_box(&derive_msg),
+                &mut fb_neigh_offs,
+                &mut fb_tag_offs,
+            );
+            black_box(out.len());
+        }),
+        measure("Cap'n Proto", Some(capnp_bytes.len()), false, false, || {
+            capnp_codec::encode_peer_into(&mut capnp_alloc, &mut capnp_out, black_box(&derive_msg));
+            black_box(capnp_out.as_slice());
+        }),
+        measure(
+            "Avro (Raw Binary)",
+            Some(avro_bytes.len()),
+            false,
+            false,
+            || {
+                avro_codec.encode_into(black_box(&avro_msg), &mut avro_out);
+                black_box(avro_out.as_slice());
             },
         ),
         measure(
@@ -1006,6 +1121,19 @@ fn main() {
                 .unwrap();
             black_box(checksum_prost(&prost_reuse));
         }),
+        measure("FlatBuffers", None, false, false, || {
+            let csum = flatbuffers_codec::decode_checksum(black_box(fb_bytes.as_slice())).unwrap();
+            black_box(csum);
+        }),
+        measure("Cap'n Proto", None, false, false, || {
+            let csum = capnp_codec::decode_checksum(black_box(capnp_bytes)).unwrap();
+            black_box(csum);
+        }),
+        measure("Avro (Raw Binary)", None, false, false, || {
+            let msg = avro_codec.decode(black_box(avro_bytes.as_slice()));
+            black_box(avro_codec::checksum(&msg));
+            black_box(msg);
+        }),
         measure("rmp-serde (MessagePack)", None, false, false, || {
             let msg: DerivePeerUpdate =
                 rmp_serde::from_slice(black_box(msgpack_bytes.as_slice())).unwrap();
@@ -1034,6 +1162,18 @@ fn main() {
             assert_eq!(city, "Frankfurt");
             black_box(city.as_ptr());
         }),
+        measure("FlatBuffers", None, false, false, || {
+            let city = flatbuffers_codec::lookup_city(black_box(fb_bytes.as_slice())).unwrap();
+            assert_eq!(city, "Frankfurt");
+            black_box(city.as_ptr());
+        }),
+        measure("Cap'n Proto", None, false, false, || {
+            capnp_codec::with_lookup_city(black_box(capnp_bytes), |city| {
+                assert_eq!(city, "Frankfurt");
+                black_box(city.as_ptr());
+            })
+            .unwrap();
+        }),
         measure("buffa (Protobuf)", None, false, false, || {
             let view =
                 buffa_pb::PeerUpdateView::decode_view(black_box(buffa_bytes.as_slice())).unwrap();
@@ -1048,6 +1188,11 @@ fn main() {
             assert_eq!(city, "Frankfurt");
             black_box(city.as_ptr());
             black_box(&msg);
+        }),
+        measure("Avro (Raw Binary)", None, false, false, || {
+            let city = avro_codec.lookup_city(black_box(avro_bytes.as_slice()));
+            assert_eq!(city, "Frankfurt");
+            black_box(city.as_ptr());
         }),
         measure("rmp-serde (MessagePack)", None, false, false, || {
             let msg: DerivePeerUpdate =
@@ -1093,6 +1238,40 @@ fn main() {
             let out = prost::Message::encode_to_vec(&msg);
             black_box(out);
         }),
+        measure("FlatBuffers", None, false, false, || {
+            let src = flatbuffers::root::<flatbuffers_codec::FbPeerUpdate<'_>>(black_box(
+                fb_bytes.as_slice(),
+            ))
+            .unwrap();
+            assert_eq!(src.location().unwrap().city(), "Frankfurt");
+            let out = flatbuffers_codec::reencode_from_fb(
+                &mut fb_builder,
+                &src,
+                Some(src.sequence() + 1),
+                None,
+                &mut fb_neigh_offs,
+                &mut fb_tag_offs,
+            );
+            black_box(out.len());
+        }),
+        measure("Cap'n Proto", None, false, false, || {
+            capnp_codec::mutate_into(
+                black_box(capnp_bytes),
+                &mut capnp_alloc,
+                &mut capnp_out,
+                true,
+                None,
+            )
+            .unwrap();
+            black_box(capnp_out.as_slice());
+        }),
+        measure("Avro (Raw Binary)", None, false, false, || {
+            let mut msg = avro_codec.decode(black_box(avro_bytes.as_slice()));
+            assert_eq!(msg.location.city, "Frankfurt");
+            msg.sequence += 1;
+            avro_codec.encode_into(&msg, &mut avro_out);
+            black_box(avro_out.as_slice());
+        }),
         measure("rmp-serde (MessagePack)", None, false, false, || {
             let mut msg: DerivePeerUpdate =
                 rmp_serde::from_slice(black_box(msgpack_bytes.as_slice())).unwrap();
@@ -1113,6 +1292,12 @@ fn main() {
     mutate_results.sort_by_key(|r| r.ns_per_op);
 
     // 5. Large Embedded Message Encode
+    let mut capnp_large_scratch = capnp::Word::allocate_zeroed_vec(8_192);
+    let mut capnp_large_alloc = capnp::message::SingleSegmentAllocator::new(
+        capnp::Word::words_to_bytes_mut(&mut capnp_large_scratch),
+    );
+    let mut capnp_large_out = Vec::with_capacity(65_536);
+    let mut avro_large_out = Vec::with_capacity(40_960);
     let mut encode_shift_results = vec![
         measure(
             "OmniBuf (Generated)",
@@ -1152,6 +1337,45 @@ fn main() {
             || {
                 let out = prost::Message::encode_to_vec(black_box(&prost_shift));
                 black_box(out);
+            },
+        ),
+        measure(
+            "FlatBuffers",
+            Some(fb_shift_bytes.len()),
+            false,
+            false,
+            || {
+                let out = flatbuffers_codec::encode_peer(
+                    &mut fb_shift_builder,
+                    black_box(&derive_shift),
+                    &mut fb_neigh_offs,
+                    &mut fb_tag_offs,
+                );
+                black_box(out.len());
+            },
+        ),
+        measure(
+            "Cap'n Proto",
+            Some(capnp_shift_bytes.len()),
+            false,
+            false,
+            || {
+                capnp_codec::encode_peer_into(
+                    &mut capnp_large_alloc,
+                    &mut capnp_large_out,
+                    black_box(&derive_shift),
+                );
+                black_box(capnp_large_out.as_slice());
+            },
+        ),
+        measure(
+            "Avro (Raw Binary)",
+            Some(avro_shift_bytes.len()),
+            false,
+            false,
+            || {
+                avro_codec.encode_into(black_box(&avro_shift_msg), &mut avro_large_out);
+                black_box(avro_large_out.as_slice());
             },
         ),
         measure(
@@ -1209,6 +1433,40 @@ fn main() {
             msg.location.as_mut().unwrap().datacenter = black_box(grown_dc_str).to_owned();
             let out = prost::Message::encode_to_vec(&msg);
             black_box(out);
+        }),
+        measure("FlatBuffers", None, false, false, || {
+            let src = flatbuffers::root::<flatbuffers_codec::FbPeerUpdate<'_>>(black_box(
+                routing_fb_bytes.as_slice(),
+            ))
+            .unwrap();
+            assert_eq!(src.location().unwrap().city(), "Frankfurt");
+            let out = flatbuffers_codec::reencode_from_fb(
+                &mut fb_shift_builder,
+                &src,
+                None,
+                Some(black_box(grown_dc_str)),
+                &mut fb_neigh_offs,
+                &mut fb_tag_offs,
+            );
+            black_box(out.len());
+        }),
+        measure("Cap'n Proto", None, false, false, || {
+            capnp_codec::mutate_into(
+                black_box(routing_capnp_bytes),
+                &mut capnp_large_alloc,
+                &mut capnp_large_out,
+                false,
+                Some(black_box(grown_dc_str)),
+            )
+            .unwrap();
+            black_box(capnp_large_out.as_slice());
+        }),
+        measure("Avro (Raw Binary)", None, false, false, || {
+            let mut msg = avro_codec.decode(black_box(routing_avro_bytes.as_slice()));
+            assert_eq!(msg.location.city, "Frankfurt");
+            msg.location.datacenter = black_box(grown_dc_str).to_owned();
+            avro_codec.encode_into(&msg, &mut avro_large_out);
+            black_box(avro_large_out.as_slice());
         }),
         measure("rmp-serde (MessagePack)", None, false, false, || {
             let mut msg: DerivePeerUpdate =
@@ -1290,4 +1548,83 @@ fn main() {
     json_text.push('\n');
     fs::write(&out_path, json_text).expect("failed to write testdata/benchmarks.json");
     println!("\nWrote benchmark report to {}", out_path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn competitor_codecs_wire_sizes_checksums_and_mutations() {
+        let derive_msg = sample_derive();
+        let expected_checksum = checksum_derive(&derive_msg);
+
+        // FlatBuffers: 600 B wire size, 11-field checksum, O(1) city lookup, and mutation
+        let mut fb_builder = flatbuffers::FlatBufferBuilder::with_capacity(1024);
+        let mut neigh_offs = Vec::with_capacity(8);
+        let mut tag_offs = Vec::with_capacity(8);
+        let fb_bytes = flatbuffers_codec::encode_peer(
+            &mut fb_builder,
+            &derive_msg,
+            &mut neigh_offs,
+            &mut tag_offs,
+        )
+        .to_vec();
+        assert_eq!(fb_bytes.len(), 600);
+        assert_eq!(
+            flatbuffers_codec::decode_checksum(&fb_bytes).unwrap(),
+            expected_checksum
+        );
+        assert_eq!(flatbuffers_codec::lookup_city(&fb_bytes), Some("Frankfurt"));
+
+        let fb_root = flatbuffers::root::<flatbuffers_codec::FbPeerUpdate<'_>>(&fb_bytes).unwrap();
+        let fb_mut = flatbuffers_codec::reencode_from_fb(
+            &mut fb_builder,
+            &fb_root,
+            Some(fb_root.sequence() + 1),
+            None,
+            &mut neigh_offs,
+            &mut tag_offs,
+        )
+        .to_vec();
+        let fb_mut_root =
+            flatbuffers::root::<flatbuffers_codec::FbPeerUpdate<'_>>(&fb_mut).unwrap();
+        assert_eq!(fb_mut_root.sequence(), derive_msg.sequence + 1);
+        assert_eq!(fb_mut_root.router_id(), derive_msg.router_id);
+
+        // Cap'n Proto: 560 B wire size, 11-field checksum, O(1) city lookup, and mutation
+        let capnp_words = capnp_codec::encode_peer_aligned(&derive_msg, 128);
+        let capnp_bytes = capnp::Word::words_to_bytes(&capnp_words);
+        assert_eq!(capnp_bytes.len(), 560);
+        assert_eq!(
+            capnp_codec::decode_checksum(capnp_bytes).unwrap(),
+            expected_checksum
+        );
+        capnp_codec::with_lookup_city(capnp_bytes, |city| assert_eq!(city, "Frankfurt")).unwrap();
+
+        let mut scratch = capnp::Word::allocate_zeroed_vec(128);
+        let mut alloc = capnp::message::SingleSegmentAllocator::new(
+            capnp::Word::words_to_bytes_mut(&mut scratch),
+        );
+        let mut capnp_mut_raw = Vec::with_capacity(1024);
+        capnp_codec::mutate_into(capnp_bytes, &mut alloc, &mut capnp_mut_raw, true, None).unwrap();
+        assert_eq!(capnp_mut_raw.len(), 560);
+        let mut capnp_mut_words = capnp::Word::allocate_zeroed_vec(capnp_mut_raw.len() / 8);
+        capnp::Word::words_to_bytes_mut(&mut capnp_mut_words).copy_from_slice(&capnp_mut_raw);
+        let capnp_mut_csum =
+            capnp_codec::decode_checksum(capnp::Word::words_to_bytes(&capnp_mut_words)).unwrap();
+        assert_eq!(capnp_mut_csum, expected_checksum.wrapping_add(1));
+
+        // Avro (Raw Binary): 313 B wire size, 11-field checksum, streaming city lookup, and mutation
+        let schema = avro_codec::parse_schema();
+        let codec = avro_codec::AvroCodec::new(&schema);
+        let avro_msg = avro_codec::PeerUpdate::from(&derive_msg);
+        let mut avro_bytes = Vec::with_capacity(512);
+        codec.encode_into(&avro_msg, &mut avro_bytes);
+        assert_eq!(avro_bytes.len(), 309);
+        let avro_dec = codec.decode(&avro_bytes);
+        assert_eq!(avro_dec, avro_msg);
+        assert_eq!(avro_codec::checksum(&avro_dec), expected_checksum);
+        assert_eq!(codec.lookup_city(&avro_bytes), "Frankfurt");
+    }
 }
