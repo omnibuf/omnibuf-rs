@@ -1,6 +1,6 @@
 {
   "language": "rust",
-  "runtime": "rustc 1.94.0",
+  "runtime": "rustc 1.101.0",
   "platform": "darwin",
   "arch": "arm64",
   "cpu": "Apple M1 Pro",
@@ -13,59 +13,59 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 64,
-          "opsPerSec": 15526905,
+          "nsPerOp": 66,
+          "opsPerSec": 15224263,
           "wireBytes": 366,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (#[derive(OmniBuf)])",
-          "nsPerOp": 72,
-          "opsPerSec": 13827247,
+          "nsPerOp": 70,
+          "opsPerSec": 14297664,
           "wireBytes": 366,
           "highlight": true
         },
         {
-          "name": "buffa (Protobuf)",
-          "nsPerOp": 166,
-          "opsPerSec": 6012490,
-          "wireBytes": 341
-        },
-        {
           "name": "Cap'n Proto",
-          "nsPerOp": 166,
-          "opsPerSec": 6028695,
+          "nsPerOp": 172,
+          "opsPerSec": 5819819,
           "wireBytes": 560
         },
         {
+          "name": "buffa (Protobuf)",
+          "nsPerOp": 174,
+          "opsPerSec": 5736841,
+          "wireBytes": 341
+        },
+        {
           "name": "prost (Protobuf)",
-          "nsPerOp": 243,
-          "opsPerSec": 4107145,
+          "nsPerOp": 239,
+          "opsPerSec": 4189478,
           "wireBytes": 341
         },
         {
           "name": "FlatBuffers",
-          "nsPerOp": 359,
-          "opsPerSec": 2787600,
+          "nsPerOp": 347,
+          "opsPerSec": 2885748,
           "wireBytes": 600
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 643,
-          "opsPerSec": 1554244,
+          "nsPerOp": 656,
+          "opsPerSec": 1524992,
           "wireBytes": 626
         },
         {
           "name": "serde_json",
-          "nsPerOp": 807,
-          "opsPerSec": 1239040,
+          "nsPerOp": 777,
+          "opsPerSec": 1287459,
           "wireBytes": 803
         },
         {
           "name": "Avro (Raw Binary)",
-          "nsPerOp": 1071,
-          "opsPerSec": 933756,
+          "nsPerOp": 1067,
+          "opsPerSec": 937463,
           "wireBytes": 309
         }
       ]
@@ -76,63 +76,63 @@
       "unit": "ns",
       "results": [
         {
+          "name": "OmniBuf (#[derive(OmniBuf)])",
+          "nsPerOp": 75,
+          "opsPerSec": 13354531,
+          "highlight": true
+        },
+        {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 74,
-          "opsPerSec": 13521110,
+          "nsPerOp": 77,
+          "opsPerSec": 13012736,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "OmniBuf (#[derive(OmniBuf)])",
-          "nsPerOp": 75,
-          "opsPerSec": 13269340,
-          "highlight": true
-        },
-        {
           "name": "OmniBuf (Zero-Copy Borrowed)",
-          "nsPerOp": 150,
-          "opsPerSec": 6685081,
+          "nsPerOp": 147,
+          "opsPerSec": 6805942,
           "highlight": true
         },
         {
           "name": "Cap'n Proto",
-          "nsPerOp": 287,
-          "opsPerSec": 3484860
+          "nsPerOp": 283,
+          "opsPerSec": 3535597
         },
         {
           "name": "buffa (Zero-Copy View)",
-          "nsPerOp": 338,
-          "opsPerSec": 2960156
+          "nsPerOp": 342,
+          "opsPerSec": 2925636
         },
         {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 426,
-          "opsPerSec": 2348826
+          "nsPerOp": 433,
+          "opsPerSec": 2311546
         },
         {
           "name": "FlatBuffers",
-          "nsPerOp": 454,
-          "opsPerSec": 2203185
+          "nsPerOp": 459,
+          "opsPerSec": 2177064
         },
         {
           "name": "prost (Protobuf)",
-          "nsPerOp": 566,
-          "opsPerSec": 1766667
+          "nsPerOp": 560,
+          "opsPerSec": 1784882
         },
         {
           "name": "Avro (Raw Binary)",
-          "nsPerOp": 762,
-          "opsPerSec": 1312140
+          "nsPerOp": 787,
+          "opsPerSec": 1270998
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 896,
-          "opsPerSec": 1116422
+          "nsPerOp": 875,
+          "opsPerSec": 1142850
         },
         {
           "name": "serde_json",
-          "nsPerOp": 1293,
-          "opsPerSec": 773610
+          "nsPerOp": 1281,
+          "opsPerSec": 780603
         }
       ]
     },
@@ -143,45 +143,45 @@
       "results": [
         {
           "name": "FlatBuffers",
-          "nsPerOp": 11,
-          "opsPerSec": 89171547
+          "nsPerOp": 12,
+          "opsPerSec": 86721416
         },
         {
           "name": "Cap'n Proto",
-          "nsPerOp": 61,
-          "opsPerSec": 16263976
+          "nsPerOp": 46,
+          "opsPerSec": 21529390
         },
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 76,
-          "opsPerSec": 13136937,
+          "nsPerOp": 77,
+          "opsPerSec": 12918562,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 324,
-          "opsPerSec": 3089511
+          "nsPerOp": 332,
+          "opsPerSec": 3008033
         },
         {
           "name": "Avro (Raw Binary)",
-          "nsPerOp": 371,
-          "opsPerSec": 2694870
+          "nsPerOp": 387,
+          "opsPerSec": 2581697
         },
         {
           "name": "prost (Protobuf)",
-          "nsPerOp": 685,
-          "opsPerSec": 1459723
+          "nsPerOp": 678,
+          "opsPerSec": 1474979
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 891,
-          "opsPerSec": 1121808
+          "nsPerOp": 864,
+          "opsPerSec": 1157473
         },
         {
           "name": "serde_json",
-          "nsPerOp": 1282,
-          "opsPerSec": 779896
+          "nsPerOp": 1272,
+          "opsPerSec": 786212
         }
       ]
     },
@@ -192,45 +192,45 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 223,
-          "opsPerSec": 4486968,
+          "nsPerOp": 222,
+          "opsPerSec": 4502116,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Cap'n Proto",
-          "nsPerOp": 502,
-          "opsPerSec": 1991714
+          "nsPerOp": 489,
+          "opsPerSec": 2045026
         },
         {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 692,
-          "opsPerSec": 1444977
+          "nsPerOp": 714,
+          "opsPerSec": 1400168
         },
         {
           "name": "FlatBuffers",
-          "nsPerOp": 830,
-          "opsPerSec": 1205007
+          "nsPerOp": 800,
+          "opsPerSec": 1249278
         },
         {
           "name": "prost (Protobuf)",
-          "nsPerOp": 949,
-          "opsPerSec": 1054102
+          "nsPerOp": 937,
+          "opsPerSec": 1066816
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 1551,
-          "opsPerSec": 644700
+          "nsPerOp": 1532,
+          "opsPerSec": 652550
         },
         {
           "name": "Avro (Raw Binary)",
-          "nsPerOp": 1860,
-          "opsPerSec": 537719
+          "nsPerOp": 1870,
+          "opsPerSec": 534667
         },
         {
           "name": "serde_json",
-          "nsPerOp": 2179,
-          "opsPerSec": 458877
+          "nsPerOp": 2125,
+          "opsPerSec": 470540
         }
       ]
     },
@@ -240,60 +240,60 @@
       "unit": "ns",
       "results": [
         {
-          "name": "OmniBuf (#[derive(OmniBuf)])",
-          "nsPerOp": 891,
-          "opsPerSec": 1122263,
-          "wireBytes": 39256,
-          "highlight": true
-        },
-        {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 901,
-          "opsPerSec": 1109913,
+          "nsPerOp": 924,
+          "opsPerSec": 1082277,
           "wireBytes": 39256,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "buffa (Protobuf)",
-          "nsPerOp": 1036,
-          "opsPerSec": 965031,
-          "wireBytes": 39227
-        },
-        {
           "name": "prost (Protobuf)",
-          "nsPerOp": 1081,
-          "opsPerSec": 925250,
+          "nsPerOp": 931,
+          "opsPerSec": 1074395,
           "wireBytes": 39227
         },
         {
-          "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 1635,
-          "opsPerSec": 611655,
-          "wireBytes": 39508
+          "name": "OmniBuf (#[derive(OmniBuf)])",
+          "nsPerOp": 1035,
+          "opsPerSec": 966352,
+          "wireBytes": 39256,
+          "highlight": true
         },
         {
-          "name": "Avro (Raw Binary)",
-          "nsPerOp": 1669,
-          "opsPerSec": 599249,
-          "wireBytes": 39191
-        },
-        {
-          "name": "Cap'n Proto",
-          "nsPerOp": 1741,
-          "opsPerSec": 574273,
-          "wireBytes": 39448
+          "name": "buffa (Protobuf)",
+          "nsPerOp": 1052,
+          "opsPerSec": 950521,
+          "wireBytes": 39227
         },
         {
           "name": "FlatBuffers",
-          "nsPerOp": 1965,
-          "opsPerSec": 509027,
+          "nsPerOp": 1326,
+          "opsPerSec": 754326,
           "wireBytes": 39488
         },
         {
+          "name": "Avro (Raw Binary)",
+          "nsPerOp": 1670,
+          "opsPerSec": 598803,
+          "wireBytes": 39191
+        },
+        {
+          "name": "rmp-serde (MessagePack)",
+          "nsPerOp": 1693,
+          "opsPerSec": 590519,
+          "wireBytes": 39508
+        },
+        {
+          "name": "Cap'n Proto",
+          "nsPerOp": 1869,
+          "opsPerSec": 534939,
+          "wireBytes": 39448
+        },
+        {
           "name": "serde_json",
-          "nsPerOp": 14498,
-          "opsPerSec": 68975,
+          "nsPerOp": 14525,
+          "opsPerSec": 68847,
           "wireBytes": 39681
         }
       ]
@@ -305,45 +305,45 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 1889,
-          "opsPerSec": 529306,
+          "nsPerOp": 1956,
+          "opsPerSec": 511249,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Cap'n Proto",
-          "nsPerOp": 2123,
-          "opsPerSec": 471051
+          "nsPerOp": 2029,
+          "opsPerSec": 492902
         },
         {
           "name": "buffa (Protobuf)",
-          "nsPerOp": 3410,
-          "opsPerSec": 293275
+          "nsPerOp": 3539,
+          "opsPerSec": 282575
         },
         {
           "name": "FlatBuffers",
-          "nsPerOp": 3731,
-          "opsPerSec": 268047
+          "nsPerOp": 3874,
+          "opsPerSec": 258158
         },
         {
           "name": "prost (Protobuf)",
-          "nsPerOp": 4008,
-          "opsPerSec": 249530
+          "nsPerOp": 4023,
+          "opsPerSec": 248575
         },
         {
           "name": "rmp-serde (MessagePack)",
-          "nsPerOp": 6792,
-          "opsPerSec": 147229
+          "nsPerOp": 6536,
+          "opsPerSec": 153002
         },
         {
           "name": "Avro (Raw Binary)",
-          "nsPerOp": 7549,
-          "opsPerSec": 132459
+          "nsPerOp": 7623,
+          "opsPerSec": 131181
         },
         {
           "name": "serde_json",
-          "nsPerOp": 16011,
-          "opsPerSec": 62457
+          "nsPerOp": 15567,
+          "opsPerSec": 64238
         }
       ]
     }
