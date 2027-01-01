@@ -388,6 +388,22 @@ pub trait Message: Default + Sized + 'static {
     /// Appends the OmniBuf wire representation of `self` to `dst`.
     fn encode_omnibuf_append(&self, dst: &mut Vec<u8>, deterministic: bool) -> Result<()>;
 
+    /// Appends the OmniBuf wire representation of `self` to `dst` at container nesting `depth`,
+    /// returning [`Error::DepthLimitExceeded`] when `depth` or any encoded container exceeds
+    /// [`MAX_NESTING_DEPTH`].
+    #[inline]
+    fn encode_omnibuf_at_depth(
+        &self,
+        dst: &mut Vec<u8>,
+        deterministic: bool,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(depth));
+        }
+        self.encode_omnibuf_append(dst, deterministic)
+    }
+
     /// Decodes `data` into `self` at recursion `depth`.
     ///
     /// When `merge` is `false`, fields absent from `data` are reset to their default values.
@@ -696,6 +712,18 @@ pub mod codec {
     pub trait Oneof: Sized + 'static {
         /// Appends the active oneof variant's tagged field to `dst`.
         fn encode_oneof(&self, dst: &mut Vec<u8>, deterministic: bool) -> Result<()>;
+
+        /// Appends the active oneof variant's tagged field to `dst` at container nesting `depth`.
+        #[inline]
+        fn encode_oneof_at_depth(
+            &self,
+            dst: &mut Vec<u8>,
+            deterministic: bool,
+            depth: usize,
+        ) -> Result<()> {
+            let _ = depth;
+            self.encode_oneof(dst, deterministic)
+        }
 
         /// Returns a strict lower bound on the encoded byte size for the active oneof arm.
         #[inline]
@@ -2153,18 +2181,33 @@ pub mod codec {
         msg: &M,
         deterministic: bool,
     ) -> Result<()> {
+        write_sub_msg_field_at_depth(dst, field_num, msg, deterministic, 0)
+    }
+
+    #[inline]
+    pub fn write_sub_msg_field_at_depth<M: Message>(
+        dst: &mut Vec<u8>,
+        field_num: u32,
+        msg: &M,
+        deterministic: bool,
+        depth: usize,
+    ) -> Result<()> {
+        let next_depth = depth + 1;
+        if next_depth > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(next_depth));
+        }
         if dst.capacity() > 16_383 {
             let min_body = msg.min_wire_size();
             if min_body > 16_383 {
                 dst.reserve(min_body.saturating_add(16));
                 let len_pos = begin_tagged_container_4b(dst, field_num, WIRE_SUB_MSG);
-                msg.encode_omnibuf_append(dst, deterministic)?;
+                msg.encode_omnibuf_at_depth(dst, deterministic, next_depth)?;
                 backpatch_container_len_4b(dst, len_pos);
                 return Ok(());
             }
         }
         let len_pos = begin_tagged_container(dst, field_num, WIRE_SUB_MSG);
-        msg.encode_omnibuf_append(dst, deterministic)?;
+        msg.encode_omnibuf_at_depth(dst, deterministic, next_depth)?;
         // SAFETY: `begin_tagged_container` appended the 2-byte length slot at `len_pos`.
         unsafe { backpatch_container_len_fast(dst, len_pos) };
         Ok(())
@@ -3601,7 +3644,27 @@ pub mod codec {
         items: &[M],
         deterministic: bool,
     ) -> Result<()> {
+        write_sub_msg_vec_field_at_depth(dst, field_num, items, deterministic, 0)
+    }
+
+    /// Encodes `Vec<M>` as `WireArray(WireSubMsg)` at container nesting `depth`.
+    #[inline]
+    pub fn write_sub_msg_vec_field_at_depth<M: Message>(
+        dst: &mut Vec<u8>,
+        field_num: u32,
+        items: &[M],
+        deterministic: bool,
+        depth: usize,
+    ) -> Result<()> {
+        let arr_depth = depth + 1;
+        if arr_depth > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(arr_depth));
+        }
+        let elem_depth = arr_depth + 1;
         let count = items.len();
+        if count > 0 && elem_depth > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(elem_depth));
+        }
         if dst.capacity() > 16_383 && count > 0 {
             if count <= 32 {
                 let mut elem_mins = [0usize; 32];
@@ -3619,7 +3682,13 @@ pub mod codec {
                     dst.reserve(min_body.saturating_add(64));
                     let len_pos = begin_tagged_array_4b(dst, field_num, WIRE_SUB_MSG, count);
                     for (item, &em) in items.iter().zip(elem_mins[..count].iter()) {
-                        write_sub_msg_elem_with_min(dst, item, em, deterministic)?;
+                        write_sub_msg_elem_with_min_at_depth(
+                            dst,
+                            item,
+                            em,
+                            deterministic,
+                            elem_depth,
+                        )?;
                     }
                     backpatch_container_len_4b(dst, len_pos);
                     return Ok(());
@@ -3641,7 +3710,7 @@ pub mod codec {
                     dst.reserve(min_body.saturating_add(64));
                     let len_pos = begin_tagged_array_4b(dst, field_num, WIRE_SUB_MSG, count);
                     for item in items {
-                        write_sub_msg_elem(dst, item, deterministic)?;
+                        write_sub_msg_elem_at_depth(dst, item, deterministic, arr_depth)?;
                     }
                     backpatch_container_len_4b(dst, len_pos);
                     return Ok(());
@@ -3661,7 +3730,7 @@ pub mod codec {
                 *ptr.add(1) = 0;
                 dst.set_len(elem_pos + 2);
             }
-            item.encode_omnibuf_append(dst, deterministic)?;
+            item.encode_omnibuf_at_depth(dst, deterministic, elem_depth)?;
             // SAFETY: We just wrote the 2-byte length slot at `elem_pos`.
             unsafe { backpatch_container_len_fast(dst, elem_pos) };
         }
@@ -3678,7 +3747,27 @@ pub mod codec {
         items: &[Box<M>],
         deterministic: bool,
     ) -> Result<()> {
+        write_box_sub_msg_vec_field_at_depth(dst, field_num, items, deterministic, 0)
+    }
+
+    /// Encodes `Vec<Box<M>>` as `WireArray(WireSubMsg)` at container nesting `depth`.
+    #[inline]
+    pub fn write_box_sub_msg_vec_field_at_depth<M: Message>(
+        dst: &mut Vec<u8>,
+        field_num: u32,
+        items: &[Box<M>],
+        deterministic: bool,
+        depth: usize,
+    ) -> Result<()> {
+        let arr_depth = depth + 1;
+        if arr_depth > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(arr_depth));
+        }
+        let elem_depth = arr_depth + 1;
         let count = items.len();
+        if count > 0 && elem_depth > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(elem_depth));
+        }
         if dst.capacity() > 16_383 && count > 0 {
             if count <= 32 {
                 let mut elem_mins = [0usize; 32];
@@ -3696,7 +3785,13 @@ pub mod codec {
                     dst.reserve(min_body.saturating_add(24));
                     let len_pos = begin_tagged_array_4b(dst, field_num, WIRE_SUB_MSG, count);
                     for (item, &em) in items.iter().zip(elem_mins[..count].iter()) {
-                        write_sub_msg_elem_with_min(dst, item.as_ref(), em, deterministic)?;
+                        write_sub_msg_elem_with_min_at_depth(
+                            dst,
+                            item.as_ref(),
+                            em,
+                            deterministic,
+                            elem_depth,
+                        )?;
                     }
                     backpatch_container_len_4b(dst, len_pos);
                     return Ok(());
@@ -3718,7 +3813,7 @@ pub mod codec {
                     dst.reserve(min_body.saturating_add(24));
                     let len_pos = begin_tagged_array_4b(dst, field_num, WIRE_SUB_MSG, count);
                     for item in items {
-                        write_sub_msg_elem(dst, item.as_ref(), deterministic)?;
+                        write_sub_msg_elem_at_depth(dst, item.as_ref(), deterministic, arr_depth)?;
                     }
                     backpatch_container_len_4b(dst, len_pos);
                     return Ok(());
@@ -3738,7 +3833,7 @@ pub mod codec {
                 *ptr.add(1) = 0;
                 dst.set_len(elem_pos + 2);
             }
-            item.encode_omnibuf_append(dst, deterministic)?;
+            item.encode_omnibuf_at_depth(dst, deterministic, elem_depth)?;
             // SAFETY: We just wrote the 2-byte length slot at `elem_pos`.
             unsafe { backpatch_container_len_fast(dst, elem_pos) };
         }
@@ -3926,17 +4021,21 @@ pub mod codec {
     }
 
     #[inline]
-    fn write_sub_msg_elem_with_min<M: Message>(
+    fn write_sub_msg_elem_with_min_at_depth<M: Message>(
         dst: &mut Vec<u8>,
         msg: &M,
         min_sub: usize,
         deterministic: bool,
+        elem_depth: usize,
     ) -> Result<()> {
+        if elem_depth > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(elem_depth));
+        }
         if min_sub > 16_383 {
             dst.reserve(min_sub.saturating_add(8));
             let elem_pos = dst.len();
             dst.extend_from_slice(&[0, 0, 0, 0]);
-            msg.encode_omnibuf_append(dst, deterministic)?;
+            msg.encode_omnibuf_at_depth(dst, deterministic, elem_depth)?;
             backpatch_container_len_4b(dst, elem_pos);
         } else {
             let elem_pos = dst.len();
@@ -3950,7 +4049,7 @@ pub mod codec {
                 *ptr.add(1) = 0;
                 dst.set_len(elem_pos + 2);
             }
-            msg.encode_omnibuf_append(dst, deterministic)?;
+            msg.encode_omnibuf_at_depth(dst, deterministic, elem_depth)?;
             // SAFETY: We just wrote the 2-byte length slot at `elem_pos`.
             unsafe { backpatch_container_len_fast(dst, elem_pos) };
         }
@@ -3964,12 +4063,28 @@ pub mod codec {
         msg: &M,
         deterministic: bool,
     ) -> Result<()> {
+        write_sub_msg_elem_at_depth(dst, msg, deterministic, 0)
+    }
+
+    /// Encodes an untagged `WireSubMsg` element inside a `WireArray` or `WireMap` at container
+    /// nesting `depth` (so the element message itself is encoded at `depth + 1`).
+    #[inline]
+    pub fn write_sub_msg_elem_at_depth<M: Message>(
+        dst: &mut Vec<u8>,
+        msg: &M,
+        deterministic: bool,
+        depth: usize,
+    ) -> Result<()> {
+        let elem_depth = depth + 1;
+        if elem_depth > MAX_NESTING_DEPTH {
+            return Err(Error::DepthLimitExceeded(elem_depth));
+        }
         let min_sub = if dst.capacity() > 16_383 {
             msg.min_wire_size()
         } else {
             0
         };
-        write_sub_msg_elem_with_min(dst, msg, min_sub, deterministic)
+        write_sub_msg_elem_with_min_at_depth(dst, msg, min_sub, deterministic, elem_depth)
     }
 
     /// Decodes an untagged `WireSubMsg` element inside a `WireArray` or `WireMap`.
@@ -5012,8 +5127,20 @@ pub mod codec {
         field: &::buffa::MessageField<M, P>,
         deterministic: bool,
     ) -> Result<()> {
+        write_buffa_message_field_at_depth(dst, field_num, field, deterministic, 0)
+    }
+
+    #[cfg(feature = "buffa")]
+    #[inline]
+    pub fn write_buffa_message_field_at_depth<M: Message, P: ::buffa::ProtoBox<M>>(
+        dst: &mut Vec<u8>,
+        field_num: u32,
+        field: &::buffa::MessageField<M, P>,
+        deterministic: bool,
+        depth: usize,
+    ) -> Result<()> {
         if let Some(m) = field.as_option() {
-            write_sub_msg_field(dst, field_num, m, deterministic)?;
+            write_sub_msg_field_at_depth(dst, field_num, m, deterministic, depth)?;
         }
         Ok(())
     }

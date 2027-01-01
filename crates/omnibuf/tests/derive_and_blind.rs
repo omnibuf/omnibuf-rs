@@ -1107,3 +1107,45 @@ fn derive_non_optional_boxed_submsg_clear_omnibuf() {
     dirty.decode_omnibuf(&[]).unwrap();
     assert_eq!(dirty, NonOptBoxHolder::default());
 }
+
+#[derive(Clone, Debug, Default, PartialEq, OmniBuf)]
+#[omnibuf(name = "DepthTreeNode")]
+struct DepthTreeNode {
+    #[omnibuf(id = 1, name = "id")]
+    id: u32,
+    #[omnibuf(id = 4, name = "primary")]
+    primary: Option<Box<DepthTreeNode>>,
+    #[omnibuf(id = 5, name = "children")]
+    children: Vec<DepthTreeNode>,
+    #[omnibuf(id = 6, name = "branches")]
+    branches: Vec<Box<DepthTreeNode>>,
+    #[omnibuf(id = 7, name = "labels")]
+    labels: HashMap<String, u64>,
+}
+
+/// Crucible regression 0496b18c0f86ef0b / b43a83f23a1aed68:
+/// 32 nested `primary` submessages (leaf `id = 1` at depth 32) decode cleanly,
+/// while re-encoding `TreeNode`'s non-omitempty `children`/`branches`/`labels`
+/// containers at depth 33 must return `Error::DepthLimitExceeded(33)`.
+#[test]
+fn derive_tree_node_depth_32_decodes_but_reencode_rejects_depth_33_containers() {
+    let depth32: &[u8] = &[
+        0x99, 0x81, 0x99, 0x7d, 0x99, 0x79, 0x99, 0x75, 0x99, 0x71, 0x99, 0x6d, 0x99, 0x69,
+        0x99, 0x65, 0x99, 0x61, 0x99, 0x5d, 0x99, 0x59, 0x99, 0x55, 0x99, 0x51, 0x99, 0x4d,
+        0x99, 0x49, 0x99, 0x45, 0x99, 0x41, 0x99, 0x3d, 0x99, 0x39, 0x99, 0x35, 0x99, 0x31,
+        0x99, 0x2d, 0x99, 0x29, 0x99, 0x25, 0x99, 0x21, 0x99, 0x1d, 0x99, 0x19, 0x99, 0x15,
+        0x99, 0x11, 0x99, 0x0d, 0x99, 0x09, 0x99, 0x05, 0x21, 0x03,
+    ];
+
+    let decoded32: DepthTreeNode = from_slice(depth32).expect("depth 32 submsg must decode");
+    assert!(matches!(
+        to_vec_deterministic(&decoded32),
+        Err(Error::DepthLimitExceeded(33))
+    ));
+
+    // Depth 31 (64 bytes): both decode and re-encode succeed, and output validates cleanly.
+    let decoded31: DepthTreeNode = from_slice(&depth32[2..]).expect("depth 31 submsg must decode");
+    let reencoded31 = to_vec_deterministic(&decoded31).expect("depth 31 must re-encode");
+    let round: DepthTreeNode = from_slice(&reencoded31).expect("re-encoded depth 31 must validate");
+    assert_eq!(round, decoded31);
+}

@@ -422,15 +422,28 @@ fn expand_struct(
             }
 
             #[inline]
+            fn encode_omnibuf_at_depth(
+                &self,
+                dst: &mut ::std::vec::Vec<u8>,
+                deterministic: bool,
+                depth: usize,
+            ) -> #krate::Result<()> {
+                if depth > #krate::MAX_NESTING_DEPTH {
+                    return ::core::result::Result::Err(#krate::Error::DepthLimitExceeded(depth));
+                }
+                let _ = (deterministic, depth);
+                #raw_encode_fast_check
+                #(#encode_stmts)*
+                ::core::result::Result::Ok(())
+            }
+
+            #[inline]
             fn encode_omnibuf_append(
                 &self,
                 dst: &mut ::std::vec::Vec<u8>,
                 deterministic: bool,
             ) -> #krate::Result<()> {
-                let _ = deterministic;
-                #raw_encode_fast_check
-                #(#encode_stmts)*
-                ::core::result::Result::Ok(())
+                self.encode_omnibuf_at_depth(dst, deterministic, 0)
             }
 
             #decode_inline_attr
@@ -655,7 +668,7 @@ fn expand_oneof_enum(
                 if *boxed {
                     encode_arms.push(quote! {
                         Self::#v_ident(ref __sub) => {
-                            #krate::codec::write_sub_msg_field(dst, #v_id, &**__sub, deterministic)?;
+                            #krate::codec::write_sub_msg_field_at_depth(dst, #v_id, &**__sub, deterministic, depth)?;
                         }
                     });
                     min_size_arms.push(quote! {
@@ -690,7 +703,7 @@ fn expand_oneof_enum(
                 } else {
                     encode_arms.push(quote! {
                         Self::#v_ident(ref __sub) => {
-                            #krate::codec::write_sub_msg_field(dst, #v_id, __sub, deterministic)?;
+                            #krate::codec::write_sub_msg_field_at_depth(dst, #v_id, __sub, deterministic, depth)?;
                         }
                     });
                     min_size_arms.push(quote! {
@@ -749,16 +762,26 @@ fn expand_oneof_enum(
             }
 
             #[inline]
+            fn encode_oneof_at_depth(
+                &self,
+                dst: &mut ::std::vec::Vec<u8>,
+                deterministic: bool,
+                depth: usize,
+            ) -> #krate::Result<()> {
+                let _ = (deterministic, depth);
+                match *self {
+                    #(#encode_arms)*
+                }
+                ::core::result::Result::Ok(())
+            }
+
+            #[inline]
             fn encode_oneof(
                 &self,
                 dst: &mut ::std::vec::Vec<u8>,
                 deterministic: bool,
             ) -> #krate::Result<()> {
-                let _ = deterministic;
-                match *self {
-                    #(#encode_arms)*
-                }
-                ::core::result::Result::Ok(())
+                self.encode_oneof_at_depth(dst, deterministic, 0)
             }
 
             #[inline]
@@ -1843,25 +1866,30 @@ fn gen_elem_writer_closure(krate: &syn::Path, shape: &ElemShape, depth_idx: usiz
             }
         },
         ElemShape::SubMsg { boxed, .. } => {
+            let depth_offset = depth_idx + 1;
             if *boxed {
                 quote! {
                     |dst, #val_ident, #det_ident| {
-                        #krate::codec::write_sub_msg_elem(dst, &**#val_ident, #det_ident)
+                        #krate::codec::write_sub_msg_elem_at_depth(dst, &**#val_ident, #det_ident, depth + #depth_offset)
                     }
                 }
             } else {
                 quote! {
                     |dst, #val_ident, #det_ident| {
-                        #krate::codec::write_sub_msg_elem(dst, #val_ident, #det_ident)
+                        #krate::codec::write_sub_msg_elem_at_depth(dst, #val_ident, #det_ident, depth + #depth_offset)
                     }
                 }
             }
         }
         ElemShape::Vec(inner) => {
             let inner_wt = inner.wire_type();
+            let depth_offset = depth_idx + 2;
             let inner_closure = gen_elem_writer_closure(krate, inner, depth_idx + 1);
             quote! {
                 |dst, #val_ident, #det_ident| {
+                    if depth + #depth_offset > #krate::MAX_NESTING_DEPTH {
+                        return ::core::result::Result::Err(#krate::Error::DepthLimitExceeded(depth + #depth_offset));
+                    }
                     #krate::codec::write_vec_elem(dst, #inner_wt, #val_ident, #det_ident, #inner_closure)
                 }
             }
@@ -1875,6 +1903,7 @@ fn gen_elem_writer_closure(krate: &syn::Path, shape: &ElemShape, depth_idx: usiz
             let k_ident = Ident::new(&format!("__mk{depth_idx}"), Span::call_site());
             let write_key = gen_write_elem_payload_expr(krate, *key_scalar, *key_wt, &k_ident);
             let val_wt = val.wire_type();
+            let depth_offset = depth_idx + 2;
             let val_closure = gen_elem_writer_closure(krate, val, depth_idx + 1);
             let fn_ident = if *is_btree {
                 quote!(write_btree_map_elem)
@@ -1883,6 +1912,9 @@ fn gen_elem_writer_closure(krate: &syn::Path, shape: &ElemShape, depth_idx: usiz
             };
             quote! {
                 |dst, #val_ident, #det_ident| {
+                    if depth + #depth_offset > #krate::MAX_NESTING_DEPTH {
+                        return ::core::result::Result::Err(#krate::Error::DepthLimitExceeded(depth + #depth_offset));
+                    }
                     #krate::codec::#fn_ident(
                         dst,
                         #krate::codec::MapWireTypes::new(#key_wt, #val_wt),
@@ -2168,11 +2200,11 @@ fn gen_encode_field(krate: &syn::Path, cf: &CompiledField) -> TokenStream2 {
         FieldShape::SubMsg { boxed, .. } => {
             if *boxed {
                 quote! {
-                    #krate::codec::write_sub_msg_field(dst, #f_id, &*self.#f_ident, deterministic)?;
+                    #krate::codec::write_sub_msg_field_at_depth(dst, #f_id, &*self.#f_ident, deterministic, depth)?;
                 }
             } else {
                 quote! {
-                    #krate::codec::write_sub_msg_field(dst, #f_id, &self.#f_ident, deterministic)?;
+                    #krate::codec::write_sub_msg_field_at_depth(dst, #f_id, &self.#f_ident, deterministic, depth)?;
                 }
             }
         }
@@ -2180,24 +2212,24 @@ fn gen_encode_field(krate: &syn::Path, cf: &CompiledField) -> TokenStream2 {
             if *boxed {
                 return quote! {
                     if let ::core::option::Option::Some(ref sub) = self.#f_ident {
-                        #krate::codec::write_sub_msg_field(dst, #f_id, &**sub, deterministic)?;
+                        #krate::codec::write_sub_msg_field_at_depth(dst, #f_id, &**sub, deterministic, depth)?;
                     }
                 };
             }
             return quote! {
                 if let ::core::option::Option::Some(ref sub) = self.#f_ident {
-                    #krate::codec::write_sub_msg_field(dst, #f_id, sub, deterministic)?;
+                    #krate::codec::write_sub_msg_field_at_depth(dst, #f_id, sub, deterministic, depth)?;
                 }
             };
         }
         FieldShape::BuffaMessageField { .. } => {
             return quote! {
-                #krate::codec::write_buffa_message_field(dst, #f_id, &self.#f_ident, deterministic)?;
+                #krate::codec::write_buffa_message_field_at_depth(dst, #f_id, &self.#f_ident, deterministic, depth)?;
             };
         }
         FieldShape::ScalarVec { scalar, elem_wt } => {
             let item_ident = Ident::new("__item", Span::call_site());
-            match (*scalar, *elem_wt) {
+            let write_arr = match (*scalar, *elem_wt) {
                 (ScalarType::F64, WIRE_FLOAT64) => quote! {
                     #krate::codec::write_float64_vec_field(dst, #f_id, &self.#f_ident)?;
                 },
@@ -2259,19 +2291,28 @@ fn gen_encode_field(krate: &syn::Path, cf: &CompiledField) -> TokenStream2 {
                         )?;
                     }
                 }
+            };
+            quote! {
+                if depth + 1 > #krate::MAX_NESTING_DEPTH {
+                    return ::core::result::Result::Err(#krate::Error::DepthLimitExceeded(depth + 1));
+                }
+                #write_arr
             }
         }
         FieldShape::BuffaEnumVec { .. } => quote! {
+            if depth + 1 > #krate::MAX_NESTING_DEPTH {
+                return ::core::result::Result::Err(#krate::Error::DepthLimitExceeded(depth + 1));
+            }
             #krate::codec::write_buffa_enum_vec_field(dst, #f_id, &self.#f_ident)?;
         },
         FieldShape::SubMsgVec { boxed, .. } => {
             if *boxed {
                 quote! {
-                    #krate::codec::write_box_sub_msg_vec_field(dst, #f_id, &self.#f_ident, deterministic)?;
+                    #krate::codec::write_box_sub_msg_vec_field_at_depth(dst, #f_id, &self.#f_ident, deterministic, depth)?;
                 }
             } else {
                 quote! {
-                    #krate::codec::write_sub_msg_vec_field(dst, #f_id, &self.#f_ident, deterministic)?;
+                    #krate::codec::write_sub_msg_vec_field_at_depth(dst, #f_id, &self.#f_ident, deterministic, depth)?;
                 }
             }
         }
@@ -2279,6 +2320,9 @@ fn gen_encode_field(krate: &syn::Path, cf: &CompiledField) -> TokenStream2 {
             let elem_wt = elem.wire_type();
             let elem_writer = gen_elem_writer_closure(krate, elem, 0);
             quote! {
+                if depth + 1 > #krate::MAX_NESTING_DEPTH {
+                    return ::core::result::Result::Err(#krate::Error::DepthLimitExceeded(depth + 1));
+                }
                 #krate::codec::write_vec_field(
                     dst,
                     #f_id,
@@ -2305,6 +2349,9 @@ fn gen_encode_field(krate: &syn::Path, cf: &CompiledField) -> TokenStream2 {
                 quote!(write_hash_map_field)
             };
             quote! {
+                if depth + 1 > #krate::MAX_NESTING_DEPTH {
+                    return ::core::result::Result::Err(#krate::Error::DepthLimitExceeded(depth + 1));
+                }
                 #krate::codec::#fn_ident(
                     dst,
                     #f_id,
@@ -2322,7 +2369,7 @@ fn gen_encode_field(krate: &syn::Path, cf: &CompiledField) -> TokenStream2 {
         FieldShape::Oneof { ty, .. } => {
             return quote! {
                 if let ::core::option::Option::Some(ref __active) = self.#f_ident {
-                    <#ty as #krate::codec::Oneof>::encode_oneof(__active, dst, deterministic)?;
+                    <#ty as #krate::codec::Oneof>::encode_oneof_at_depth(__active, dst, deterministic, depth)?;
                 }
             };
         }
