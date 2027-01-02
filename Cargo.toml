@@ -27,7 +27,7 @@ buffa = "0.10"
 buffa-build = "0.10"
 buffa-descriptor = { version = "0.10", features = ["reflect", "std"] }
 capnp = "0.28"
-flatbuffers = "25.12"
+flatbuffers = "26.0"
 itoa = "1.0"
 proc-macro2 = "1.0"
 prost = "0.14"
