@@ -58,7 +58,10 @@ fn error_display_and_core_error_paths() {
     assert!(dec.charge_alloc(1).is_err());
 
     // validate_utf8 and read_str_slice return InvalidUtf8 on invalid bytes.
-    assert_eq!(validate_utf8(&[0xff, 0xfe]).unwrap_err(), Error::InvalidUtf8);
+    assert_eq!(
+        validate_utf8(&[0xff, 0xfe]).unwrap_err(),
+        Error::InvalidUtf8
+    );
     assert_eq!(validate_utf8(b"hello").unwrap(), "hello");
 
     let mut invalid_str_buf = Vec::new();
@@ -295,8 +298,14 @@ fn wire_skip_helpers_and_random_access_readers() {
     // fast_skip_value, skip_value_opt, skip_value across wire types + invalid cases
     let mut skip_buf = Vec::new();
     append_varint(&mut skip_buf, 12345);
-    assert_eq!(fast_skip_value(&skip_buf, 0, WIRE_UINT), Some(skip_buf.len()));
-    assert_eq!(skip_value_opt(&skip_buf, 0, WIRE_UINT), Some(skip_buf.len()));
+    assert_eq!(
+        fast_skip_value(&skip_buf, 0, WIRE_UINT),
+        Some(skip_buf.len())
+    );
+    assert_eq!(
+        skip_value_opt(&skip_buf, 0, WIRE_UINT),
+        Some(skip_buf.len())
+    );
     assert_eq!(skip_value(&skip_buf, 0, WIRE_UINT).unwrap(), skip_buf.len());
     assert_eq!(fast_skip_value(&[], 0, WIRE_BOOL_TRUE), Some(0));
     assert_eq!(skip_value(&[0u8; 4], 0, WIRE_FIXED32).unwrap(), 4);
